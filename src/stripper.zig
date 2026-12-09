@@ -49,24 +49,121 @@ const Stripper = struct {
 
     fn run(self: *Stripper) zts.StripError!void {
         var stmt_start = true;
-
         while (!self.c.isEof()) {
-            const tok = self.c.cur();
+            stmt_start = try self.step(stmt_start);
+        }
+    }
 
-            if (stmt_start) {
-                if (try self.tryStripStatement()) {
-                    stmt_start = true;
-                    continue;
+    /// Processes a single construct or token and returns whether the next token
+    /// is at a statement boundary.
+    fn step(self: *Stripper, stmt_start: bool) zts.StripError!bool {
+        const tok = self.c.cur();
+
+        if (stmt_start) {
+            if (try self.tryStripStatement()) {
+                return true;
+            }
+        }
+
+        // Variable declarations: `const`, `var`, `let` (at stmt start or inside `for (...)`).
+        if (tok.type == .keyword_const or tok.type == .keyword_var or
+            (tok.isIdent(self.source, "let") and self.isLetDeclStart()))
+        {
+            // Non-erasable `const enum` at statement start was already caught in tryStripStatement.
+            try self.stripVarDeclaration();
+            return self.c.prev().type == .punct_semi or self.c.cur().had_lt;
+        }
+
+        // Function declarations & expressions: `[async] function [*] [name] [<T>](params)[: Ret] { ... }`
+        // (and overload signatures without `{` at statement start).
+        if (tok.type == .keyword_function) {
+            try self.stripFunction(tok.start, stmt_start);
+            return stmt_start and (self.c.prev().type == .punct_semi or self.c.prev().type == .punct_rbrace);
+        }
+        if (tok.isIdent(self.source, "async") and self.c.peek(1).type == .keyword_function and !self.c.peek(1).had_lt) {
+            const start = tok.start;
+            _ = self.c.advance(); // 'async'
+            try self.stripFunction(start, stmt_start);
+            return stmt_start and (self.c.prev().type == .punct_semi or self.c.prev().type == .punct_rbrace);
+        }
+
+        // `catch (e: unknown)`
+        if (tok.type == .keyword_catch and self.c.peek(1).type == .punct_lparen) {
+            _ = self.c.advance(); // 'catch'
+            _ = self.c.advance(); // '('
+            self.stripBindingPatternAndType(false);
+            if (self.c.cur().type == .punct_rparen) _ = self.c.advance();
+            return false;
+        }
+
+        // Arrow functions: `(a: T, b?: U): R => ...` or `async (a: T): R => ...`
+        if (tok.type == .punct_lparen) {
+            if (try self.tryStripArrowFunction()) {
+                return false;
+            }
+        }
+
+        // `abstract class ...` or `class ...` (declaration or expression)
+        if (tok.type == .keyword_class) {
+            try self.stripClass(tok.start);
+            return stmt_start;
+        }
+        if (stmt_start and tok.isIdent(self.source, "abstract") and self.c.peek(1).type == .keyword_class and !self.c.peek(1).had_lt) {
+            self.blank(tok.start, tok.end);
+            _ = self.c.advance(); // 'abstract'
+            try self.stripClass(tok.start);
+            return true;
+        }
+
+        // `as Type` / `as const` / `satisfies Type`
+        if ((tok.isIdent(self.source, "as") or tok.isIdent(self.source, "satisfies")) and
+            !tok.had_lt and self.c.pos > 0 and canEndExpr(self.c.prev().type))
+        {
+            const op_start = self.c.advance().start;
+            if (tok.isIdent(self.source, "as") and self.c.cur().type == .keyword_const) {
+                _ = self.c.advance();
+                self.blank(op_start, self.c.prev().end);
+            } else {
+                _ = type_skip.skipType(&self.c);
+                self.blank(op_start, self.c.prev().end);
+            }
+            return false;
+        }
+
+        // Postfix non-null assertion `expr!` (not prefix `!expr`, not `!=`/`!==`)
+        if (tok.type == .punct_bang and !tok.had_lt and self.c.pos > 0 and canEndExpr(self.c.prev().type)) {
+            _ = self.c.advance();
+            self.blank(tok.start, tok.end);
+            return false;
+        }
+
+        // Generic arrow function `<T>(x: T): T => ...` or generic call/new/tagged-template `fn<T>(...)`
+        if (tok.type == .punct_lt) {
+            if (try self.tryStripGenericArrowFunction()) {
+                return false;
+            }
+            if (!tok.had_lt and self.c.pos > 0 and canPrecedeTypeArgs(self.c.prev().type)) {
+                if (self.tryStripCallTypeArgs()) {
+                    return false;
                 }
             }
-
-            // Advance one token and update whether the next token begins a statement.
-            _ = self.c.advance();
-            stmt_start = switch (tok.type) {
-                .punct_semi, .punct_lbrace, .punct_rbrace => true,
-                else => self.c.cur().had_lt and canEndStmtBeforeNewline(tok.type),
-            };
         }
+
+        // Advance one token and update whether the next token begins a statement.
+        _ = self.c.advance();
+        return switch (tok.type) {
+            .punct_semi, .punct_lbrace, .punct_rbrace => true,
+            else => self.c.cur().had_lt and canEndStmtBeforeNewline(tok.type),
+        };
+    }
+
+    /// True if `let` at cursor starts a variable declaration rather than being used
+    /// as an identifier (`let = 1`, `obj.let`, `let()`).
+    fn isLetDeclStart(self: *const Stripper) bool {
+        if (self.c.pos > 0 and self.c.prev().type == .punct_dot) return false;
+        const next = self.c.peek(1);
+        if (next.had_lt) return false;
+        return next.type == .identifier or next.type == .punct_lbrace or next.type == .punct_lbracket;
     }
 
     fn tryStripStatement(self: *Stripper) zts.StripError!bool {
@@ -121,6 +218,576 @@ const Stripper = struct {
         return false;
     }
 
+    // ===== Phase 2: Variables, Functions, Parameters, Arrows =====
+
+    /// Strips type annotations and definite-assignment `!` from a `var`/`let`/`const`
+    /// declaration list, while recursively stripping any expressions inside initializers.
+    fn stripVarDeclaration(self: *Stripper) zts.StripError!void {
+        _ = self.c.advance(); // 'const' / 'let' / 'var'
+
+        while (!self.c.isEof()) {
+            self.stripBindingPatternAndType(true);
+
+            // Optional initializer `= expr`
+            if (self.c.cur().type == .punct_assign) {
+                _ = self.c.advance(); // '='
+                try self.stripExprUntil(&.{ .punct_comma, .punct_semi, .punct_rparen, .punct_rbrace });
+            }
+
+            if (self.c.cur().type == .punct_comma) {
+                _ = self.c.advance();
+                continue;
+            }
+            if (self.c.cur().type == .punct_semi) {
+                _ = self.c.advance();
+            }
+            break;
+        }
+    }
+
+    /// Consumes a binding pattern (`ident`, `{ ... }`, `[ ... ]`) and blanks any
+    /// trailing `!: Type` (when `allow_definite_bang`) or `: Type` (or `?: Type`
+    /// handled by `stripParamList`).
+    fn stripBindingPatternAndType(self: *Stripper, allow_definite_bang: bool) void {
+        switch (self.c.cur().type) {
+            .identifier => _ = self.c.advance(),
+            .punct_lbrace => _ = type_skip.skipBalanced(&self.c, .punct_lbrace, .punct_rbrace),
+            .punct_lbracket => _ = type_skip.skipBalanced(&self.c, .punct_lbracket, .punct_rbracket),
+            else => return,
+        }
+
+        // Definite assignment assertion `let x!: number;`
+        if (allow_definite_bang and self.c.cur().type == .punct_bang and self.c.peek(1).type == .punct_colon) {
+            const bang_start = self.c.advance().start; // '!'
+            _ = self.c.advance(); // ':'
+            _ = type_skip.skipTypeAnnotation(&self.c);
+            self.blank(bang_start, self.c.prev().end);
+            return;
+        }
+
+        if (self.c.cur().type == .punct_colon) {
+            const colon_start = self.c.advance().start; // ':'
+            _ = type_skip.skipTypeAnnotation(&self.c);
+            self.blank(colon_start, self.c.prev().end);
+        }
+    }
+
+    /// Strips `<T>`, parameter types, return type, and (for statement-level overloads
+    /// without a body `{`) blanks the entire overload signature.
+    fn stripFunction(self: *Stripper, decl_start: usize, allow_overload: bool) zts.StripError!void {
+        _ = self.c.advance(); // 'function'
+        if (self.c.cur().type == .punct_star) _ = self.c.advance(); // generator `*`
+        if (self.c.cur().type == .identifier) _ = self.c.advance(); // optional name
+
+        // Optional generic type parameters `<T extends U>`
+        if (self.c.cur().type == .punct_lt) {
+            const lt_start = self.c.cur().start;
+            if (type_skip.skipAngleList(&self.c)) {
+                self.blank(lt_start, self.c.prev().end);
+            }
+        }
+
+        // Parameter list `( ... )`
+        if (self.c.cur().type == .punct_lparen) {
+            try self.stripParamList();
+        }
+
+        // Optional return type `: ReturnType`
+        if (self.c.cur().type == .punct_colon) {
+            const colon_start = self.c.advance().start;
+            _ = type_skip.skipType(&self.c);
+            self.blank(colon_start, self.c.prev().end);
+        }
+
+        // Function overload signature (no `{` body): blank the entire signature!
+        if (allow_overload and self.c.cur().type != .punct_lbrace) {
+            self.skipOptionalSemi();
+            self.blank(decl_start, self.c.prev().end);
+        }
+    }
+
+    /// Strips type annotations inside a parameter list `( ... )` starting at `(`.
+    /// Handles `this: Ctx`, `...rest: T[]`, `param?: T = default`, and destructuring
+    /// `({ a, b = 1 }?: Opts = {})`.
+    fn stripParamList(self: *Stripper) zts.StripError!void {
+        if (self.c.cur().type != .punct_lparen) return;
+        _ = self.c.advance(); // '('
+
+        var param_index: usize = 0;
+        while (!self.c.isEof() and self.c.cur().type != .punct_rparen) {
+            // `this: ThisType` as the first parameter is purely a TS type annotation.
+            if (param_index == 0 and self.c.cur().type == .keyword_this) {
+                const this_start = self.c.advance().start;
+                if (self.c.cur().type == .punct_colon) {
+                    _ = self.c.advance();
+                    _ = type_skip.skipTypeAnnotation(&self.c);
+                }
+                if (self.c.cur().type == .punct_comma) {
+                    _ = self.c.advance();
+                }
+                self.blank(this_start, self.c.prev().end);
+                param_index += 1;
+                continue;
+            }
+
+            // Optional rest `...`
+            if (self.c.cur().type == .punct_ellipsis) {
+                _ = self.c.advance();
+            }
+
+            // Binding pattern (`ident`, `{ ... }`, `[ ... ]`)
+            switch (self.c.cur().type) {
+                .identifier => _ = self.c.advance(),
+                .punct_lbrace => _ = type_skip.skipBalanced(&self.c, .punct_lbrace, .punct_rbrace),
+                .punct_lbracket => _ = type_skip.skipBalanced(&self.c, .punct_lbracket, .punct_rbracket),
+                else => {
+                    _ = self.c.advance();
+                    param_index += 1;
+                    continue;
+                },
+            }
+
+            // Optional `?` marker on parameter (`x?: number` or `x?`)
+            if (self.c.cur().type == .punct_question) {
+                const q = self.c.advance();
+                self.blank(q.start, q.end);
+            }
+
+            // Optional `: Type`
+            if (self.c.cur().type == .punct_colon) {
+                const colon_start = self.c.advance().start;
+                _ = type_skip.skipTypeAnnotation(&self.c);
+                self.blank(colon_start, self.c.prev().end);
+            }
+
+            // Optional default value `= expr`
+            if (self.c.cur().type == .punct_assign) {
+                _ = self.c.advance();
+                try self.stripExprUntil(&.{ .punct_comma, .punct_rparen });
+            }
+
+            if (self.c.cur().type == .punct_comma) {
+                _ = self.c.advance();
+            }
+            param_index += 1;
+        }
+
+        if (self.c.cur().type == .punct_rparen) _ = self.c.advance();
+    }
+
+    /// Checks whether `(...)` at cursor is an arrow function `(params)[: Ret] =>`
+    /// and if so, strips its parameter and return types. Otherwise leaves cursor unchanged.
+    fn tryStripArrowFunction(self: *Stripper) zts.StripError!bool {
+        const saved = self.c.pos;
+        if (!type_skip.skipBalanced(&self.c, .punct_lparen, .punct_rparen)) {
+            self.c.pos = saved;
+            return false;
+        }
+
+        var ret_colon_start: ?usize = null;
+        var ret_end: usize = 0;
+
+        if (self.c.cur().type == .punct_colon) {
+            ret_colon_start = self.c.advance().start;
+            _ = type_skip.skipType(&self.c);
+            ret_end = self.c.prev().end;
+        }
+
+        if (self.c.cur().type != .punct_arrow or self.c.cur().had_lt) {
+            self.c.pos = saved;
+            return false;
+        }
+
+        const after_arrow = self.c.pos + 1;
+        if (ret_colon_start) |cs| {
+            self.blank(cs, ret_end);
+        }
+
+        // Rewind to `(` to strip parameter types, then jump past `=>`.
+        self.c.pos = saved;
+        try self.stripParamList();
+        self.c.pos = after_arrow;
+        return true;
+    }
+
+    /// Checks whether `<T>(params)[: Ret] =>` at cursor is a generic arrow function.
+    fn tryStripGenericArrowFunction(self: *Stripper) zts.StripError!bool {
+        const saved = self.c.pos;
+        const lt_start = self.c.cur().start;
+        if (!type_skip.skipAngleList(&self.c)) {
+            self.c.pos = saved;
+            return false;
+        }
+        const lt_end = self.c.prev().end;
+
+        if (self.c.cur().type != .punct_lparen) {
+            self.c.pos = saved;
+            return false;
+        }
+
+        if (try self.tryStripArrowFunction()) {
+            self.blank(lt_start, lt_end);
+            return true;
+        }
+
+        self.c.pos = saved;
+        return false;
+    }
+
+    /// Checks whether `<T, U>` at cursor is a type-argument list on a call, `new`,
+    /// or tagged template (`fn<T>(...)`, `new Map<K, V>()`, `` tag<T>`...` ``, `fn<T>?.()`).
+    fn tryStripCallTypeArgs(self: *Stripper) bool {
+        const saved = self.c.pos;
+        const lt_start = self.c.cur().start;
+        if (!type_skip.skipAngleList(&self.c)) {
+            self.c.pos = saved;
+            return false;
+        }
+        const lt_end = self.c.prev().end;
+        const after = self.c.cur().type;
+        const is_call_args = after == .punct_lparen or
+            after == .template_no_substitution or
+            after == .template_head or
+            (after == .punct_question_dot and self.c.peek(1).type == .punct_lparen);
+        if (is_call_args) {
+            self.blank(lt_start, lt_end);
+            return true;
+        }
+        self.c.pos = saved;
+        return false;
+    }
+
+    // ===== Phase 3: Classes & Class Members =====
+
+    fn stripClass(self: *Stripper, _: usize) zts.StripError!void {
+        _ = self.c.advance(); // 'class'
+
+        // Optional class name
+        if (self.c.cur().type == .identifier and !self.c.isIdent("extends") and !self.c.isIdent("implements")) {
+            _ = self.c.advance();
+        }
+
+        // Optional class type params `<T extends U>`
+        if (self.c.cur().type == .punct_lt) {
+            const lt_start = self.c.cur().start;
+            if (type_skip.skipAngleList(&self.c)) {
+                self.blank(lt_start, self.c.prev().end);
+            }
+        }
+
+        // Optional `extends BaseExpr<T>`
+        if (self.c.cur().type == .keyword_extends) {
+            _ = self.c.advance();
+            while (!self.c.isEof() and self.c.cur().type != .punct_lbrace and !self.c.isIdent("implements")) {
+                if (self.c.cur().type == .punct_lt and !self.c.cur().had_lt) {
+                    const lt_start = self.c.cur().start;
+                    const saved = self.c.pos;
+                    if (type_skip.skipAngleList(&self.c) and
+                        (self.c.cur().type == .punct_lbrace or self.c.isIdent("implements")))
+                    {
+                        self.blank(lt_start, self.c.prev().end);
+                        continue;
+                    }
+                    self.c.pos = saved;
+                }
+                _ = try self.step(false);
+            }
+        }
+
+        // Optional `implements A, B<T>`
+        if (self.c.isIdent("implements")) {
+            const impl_start = self.c.advance().start;
+            while (!self.c.isEof() and self.c.cur().type != .punct_lbrace) {
+                if (!type_skip.skipType(&self.c)) break;
+                if (self.c.cur().type == .punct_comma) {
+                    _ = self.c.advance();
+                } else {
+                    break;
+                }
+            }
+            self.blank(impl_start, self.c.prev().end);
+        }
+
+        if (self.c.cur().type != .punct_lbrace) return;
+        try self.stripClassBody();
+    }
+
+    fn stripClassBody(self: *Stripper) zts.StripError!void {
+        _ = self.c.advance(); // '{'
+
+        while (!self.c.isEof() and self.c.cur().type != .punct_rbrace) {
+            if (self.c.cur().type == .punct_semi) {
+                _ = self.c.advance();
+                continue;
+            }
+
+            // Decorators `@dec` / `@dec(args)` before class member
+            if (self.c.cur().type == .punct_at) {
+                _ = self.c.advance();
+                while (!self.c.isEof() and !self.c.cur().had_lt) {
+                    if (self.c.cur().type == .punct_lparen) {
+                        _ = self.c.advance();
+                        try self.stripExprUntil(&.{.punct_rparen});
+                        if (self.c.cur().type == .punct_rparen) _ = self.c.advance();
+                        break;
+                    }
+                    if (self.c.cur().type == .identifier or self.c.cur().type == .punct_dot) {
+                        _ = self.c.advance();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // `static { ... }` static initialization block
+            if (self.c.isIdent("static") and self.c.peek(1).type == .punct_lbrace) {
+                _ = self.c.advance(); // 'static'
+                try self.stripBlock();
+                continue;
+            }
+
+            const member_start = self.c.cur().start;
+            var is_ambient_or_abstract = false;
+
+            // Strip TS member modifiers (`public`, `private`, `protected`, `readonly`,
+            // `override`, `abstract`, `declare`, `accessor`) while keeping JS `static`/`async`.
+            while (!self.c.isEof()) {
+                const m = self.c.cur();
+                if (m.isIdent(self.source, "static") or m.isIdent(self.source, "async")) {
+                    if (self.isFollowedByMemberName()) {
+                        _ = self.c.advance();
+                        continue;
+                    }
+                    break;
+                }
+                if (isTsMemberModifier(m, self.source) and self.isFollowedByMemberName()) {
+                    if (m.isIdent(self.source, "abstract") or m.isIdent(self.source, "declare")) {
+                        is_ambient_or_abstract = true;
+                    }
+                    self.blank(m.start, m.end);
+                    _ = self.c.advance();
+                    continue;
+                }
+                break;
+            }
+
+            // Index signature: `[key: string]: ValueType;`
+            if (self.c.cur().type == .punct_lbracket) {
+                const saved = self.c.pos;
+                _ = type_skip.skipBalanced(&self.c, .punct_lbracket, .punct_rbracket);
+                if (self.c.cur().type == .punct_colon) {
+                    // Check if it's `[key: string]: Type;` vs computed property `[expr]: Type = val;`
+                    // Inside `[...]`, an index signature has `ident :` as its first two inner tokens.
+                    if (self.c.tokens[saved + 1].type == .identifier and self.c.tokens[saved + 2].type == .punct_colon) {
+                        _ = self.c.advance(); // ':'
+                        _ = type_skip.skipType(&self.c);
+                        self.skipOptionalSemi();
+                        self.blank(member_start, self.c.prev().end);
+                        continue;
+                    }
+                }
+                self.c.pos = saved;
+            }
+
+            // Optional `get` / `set` / `*`
+            if ((self.c.isIdent("get") or self.c.isIdent("set")) and self.isFollowedByMemberName()) {
+                _ = self.c.advance();
+            }
+            if (self.c.cur().type == .punct_star) {
+                _ = self.c.advance();
+            }
+
+            // Member name: identifier, `#private`, string/number literal, or `[computed]`
+            const is_constructor = self.c.isIdent("constructor");
+            switch (self.c.cur().type) {
+                .identifier, .private_identifier, .string_literal, .numeric_literal => _ = self.c.advance(),
+                .punct_lbracket => {
+                    _ = self.c.advance();
+                    try self.stripExprUntil(&.{.punct_rbracket});
+                    if (self.c.cur().type == .punct_rbracket) _ = self.c.advance();
+                },
+                else => {
+                    if (self.c.cur().type != .punct_rbrace) _ = self.c.advance();
+                    continue;
+                },
+            }
+
+            // Optional `?` or definite `!` on member name (`foo?: number`, `bar!: string`, `meth?(): void`)
+            if (self.c.cur().type == .punct_question or self.c.cur().type == .punct_bang) {
+                const q = self.c.advance();
+                self.blank(q.start, q.end);
+            }
+
+            // Method / constructor: optional `<T>`, then `(...)`
+            if (self.c.cur().type == .punct_lt) {
+                const lt_start = self.c.cur().start;
+                if (type_skip.skipAngleList(&self.c)) {
+                    self.blank(lt_start, self.c.prev().end);
+                }
+            }
+
+            if (self.c.cur().type == .punct_lparen) {
+                if (is_constructor) {
+                    try self.stripConstructorParamList();
+                } else {
+                    try self.stripParamList();
+                }
+                if (self.c.cur().type == .punct_colon) {
+                    const colon_start = self.c.advance().start;
+                    _ = type_skip.skipType(&self.c);
+                    self.blank(colon_start, self.c.prev().end);
+                }
+                if (self.c.cur().type == .punct_lbrace) {
+                    try self.stripBlock();
+                } else {
+                    // Abstract method or method overload signature (no `{` body): blank entire member.
+                    self.skipOptionalSemi();
+                    self.blank(member_start, self.c.prev().end);
+                }
+                continue;
+            }
+
+            // Field: optional `: Type`, optional `= init`
+            if (self.c.cur().type == .punct_colon) {
+                const colon_start = self.c.advance().start;
+                _ = type_skip.skipTypeAnnotation(&self.c);
+                self.blank(colon_start, self.c.prev().end);
+            }
+
+            if (self.c.cur().type == .punct_assign) {
+                _ = self.c.advance();
+                try self.stripExprUntil(&.{ .punct_semi, .punct_rbrace });
+            }
+
+            self.skipOptionalSemi();
+            if (is_ambient_or_abstract) {
+                self.blank(member_start, self.c.prev().end);
+            }
+        }
+
+        if (self.c.cur().type == .punct_rbrace) _ = self.c.advance();
+    }
+
+    /// Like `stripParamList`, but detects TypeScript parameter properties
+    /// (`constructor(public x: number)`) and rejects them in `erasable_only` mode.
+    fn stripConstructorParamList(self: *Stripper) zts.StripError!void {
+        if (self.c.cur().type != .punct_lparen) return;
+        const saved = self.c.pos;
+        _ = self.c.advance(); // '('
+
+        var depth: usize = 0;
+        while (!self.c.isEof() and !(depth == 0 and self.c.cur().type == .punct_rparen)) {
+            const t = self.c.cur();
+            if (depth == 0 and isParamPropModifier(t, self.source)) {
+                const next = self.c.peek(1);
+                if (next.type == .identifier or next.type == .punct_lbrace or next.type == .punct_lbracket) {
+                    if (self.options.erasable_only) {
+                        return self.fail(error.UnsupportedSyntax, t, "TypeScript constructor parameter properties are not erasable syntax");
+                    }
+                }
+            }
+            if (t.type == .punct_lparen or t.type == .punct_lbracket or t.type == .punct_lbrace) {
+                depth += 1;
+            } else if (t.type == .punct_rparen or t.type == .punct_rbracket or t.type == .punct_rbrace) {
+                if (depth > 0) depth -= 1;
+            }
+            _ = self.c.advance();
+        }
+
+        self.c.pos = saved;
+        try self.stripParamList();
+    }
+
+    /// Recursively strips a `{ ... }` block statement / method body.
+    fn stripBlock(self: *Stripper) zts.StripError!void {
+        if (self.c.cur().type != .punct_lbrace) return;
+        _ = self.c.advance(); // '{'
+        var stmt_start = true;
+        while (!self.c.isEof() and self.c.cur().type != .punct_rbrace) {
+            if (self.c.cur().type == .punct_lbrace) {
+                try self.stripBlock();
+                stmt_start = true;
+                continue;
+            }
+            stmt_start = try self.step(stmt_start);
+        }
+        if (self.c.cur().type == .punct_rbrace) _ = self.c.advance();
+    }
+
+    fn isFollowedByMemberName(self: *const Stripper) bool {
+        const next = self.c.peek(1);
+        if (next.had_lt) return false;
+        return switch (next.type) {
+            .identifier, .private_identifier, .string_literal, .numeric_literal, .punct_lbracket, .punct_star => true,
+            else => false,
+        };
+    }
+
+    /// Runs `step()` across an expression until hitting one of `stops` at nesting
+    /// depth 0 (or ASI newline before a new statement when `stops` contains `.punct_semi`).
+    fn stripExprUntil(self: *Stripper, stops: []const TokenType) zts.StripError!void {
+        var paren_depth: usize = 0;
+        var bracket_depth: usize = 0;
+        var brace_depth: usize = 0;
+        const allow_asi = std.mem.indexOfScalar(TokenType, stops, .punct_semi) != null;
+
+        while (!self.c.isEof()) {
+            const tt = self.c.cur().type;
+            if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                for (stops) |s| {
+                    if (tt == s) return;
+                }
+                if (tt == .keyword_in or self.c.isIdent("of")) return;
+                if (allow_asi and self.c.cur().had_lt and self.c.pos > 0 and
+                    canEndStmtBeforeNewline(self.c.prev().type) and
+                    !continuesExprAfterNewline(tt))
+                {
+                    return;
+                }
+            }
+
+            if (tt == .punct_lparen) {
+                if (try self.tryStripArrowFunction()) continue;
+                paren_depth += 1;
+                _ = self.c.advance();
+                continue;
+            }
+            if (tt == .punct_rparen) {
+                if (paren_depth == 0) return;
+                paren_depth -= 1;
+                _ = self.c.advance();
+                continue;
+            }
+            if (tt == .punct_lbracket) {
+                bracket_depth += 1;
+                _ = self.c.advance();
+                continue;
+            }
+            if (tt == .punct_rbracket) {
+                if (bracket_depth == 0) return;
+                bracket_depth -= 1;
+                _ = self.c.advance();
+                continue;
+            }
+            if (tt == .punct_lbrace) {
+                brace_depth += 1;
+                _ = self.c.advance();
+                continue;
+            }
+            if (tt == .punct_rbrace) {
+                if (brace_depth == 0) return;
+                brace_depth -= 1;
+                _ = self.c.advance();
+                continue;
+            }
+
+            _ = try self.step(brace_depth > 0 and (self.c.prev().type == .punct_lbrace or self.c.prev().type == .punct_semi or self.c.prev().type == .punct_rbrace));
+        }
+    }
+
+    // ===== Phase 1: Export, Import, Interface, Type Alias, Declare =====
+
     fn tryStripExport(self: *Stripper) zts.StripError!bool {
         const start = self.c.cur().start;
         const saved = self.c.pos;
@@ -149,6 +816,35 @@ const Stripper = struct {
             if (try self.tryStripDeclare(start)) return true;
             self.c.pos = saved;
             return false;
+        }
+
+        // `export [default] [abstract] class ...`
+        if (next.isIdent(self.source, "abstract") and self.c.peek(2).type == .keyword_class and !self.c.peek(2).had_lt) {
+            _ = self.c.advance(); // 'export'
+            const abs_tok = self.c.advance(); // 'abstract'
+            self.blank(abs_tok.start, abs_tok.end);
+            try self.stripClass(abs_tok.start);
+            return true;
+        }
+        if (next.type == .keyword_default and self.c.peek(2).isIdent(self.source, "abstract") and
+            self.c.peek(3).type == .keyword_class and !self.c.peek(3).had_lt)
+        {
+            _ = self.c.advance(); // 'export'
+            _ = self.c.advance(); // 'default'
+            const abs_tok = self.c.advance(); // 'abstract'
+            self.blank(abs_tok.start, abs_tok.end);
+            try self.stripClass(abs_tok.start);
+            return true;
+        }
+
+        // `export [async] function ...` (handle overload blanking including `export`)
+        if (next.type == .keyword_function or
+            (next.isIdent(self.source, "async") and self.c.peek(2).type == .keyword_function and !self.c.peek(2).had_lt))
+        {
+            _ = self.c.advance(); // 'export'
+            if (self.c.isIdent("async")) _ = self.c.advance();
+            try self.stripFunction(start, true);
+            return true;
         }
 
         // `export type ...`
@@ -241,7 +937,6 @@ const Stripper = struct {
             if (!is_value_default and (after.type == .punct_lbrace or after.type == .punct_star or after.type == .identifier)) {
                 _ = self.c.advance(); // 'import'
                 _ = self.c.advance(); // 'type'
-                // Skip default / `* as ns` / `{ ... }`
                 if (self.c.cur().type == .identifier) {
                     _ = self.c.advance();
                     if (self.c.cur().type == .punct_comma) _ = self.c.advance();
@@ -282,7 +977,6 @@ const Stripper = struct {
             const comma_tok = self.c.advance(); // ','
             const all_type = self.stripNamedSpecifierListInner();
             if (all_type) {
-                // `import def, { type A } from '...'` -> `import def            from '...'`
                 self.blank(comma_tok.start, self.c.prev().end);
             }
             self.skipOptionalFromClause();
@@ -293,10 +987,6 @@ const Stripper = struct {
         return false;
     }
 
-    /// Handles `{ ... } [from '...']` for both `import { ... }` and `export { ... }`.
-    /// When every specifier inside `{ ... }` is a `type` specifier, blanks the entire
-    /// statement from `stmt_start`; otherwise blanks only the `type` specifiers and
-    /// their separating commas.
     fn stripNamedSpecifierList(self: *Stripper, stmt_start: usize, keep_outer: bool) bool {
         const all_type = self.stripNamedSpecifierListInner();
         self.skipOptionalFromClause();
@@ -307,9 +997,6 @@ const Stripper = struct {
         return true;
     }
 
-    /// Scans `{ spec1, spec2, ... }` starting at `{`, blanking any `type X [as Y]`
-    /// specifiers (plus their adjacent comma). Returns `true` if there was at least
-    /// one specifier and ALL of them were `type` specifiers.
     fn stripNamedSpecifierListInner(self: *Stripper) bool {
         if (self.c.cur().type != .punct_lbrace) return false;
         _ = self.c.advance(); // '{'
@@ -324,9 +1011,7 @@ const Stripper = struct {
 
             if (is_type_spec) {
                 _ = self.c.advance(); // 'type'
-                // name (ident or string literal)
                 if (!self.c.isEof() and self.c.cur().type != .punct_rbrace) _ = self.c.advance();
-                // optional `as alias`
                 if (self.c.isIdent("as")) {
                     _ = self.c.advance();
                     if (!self.c.isEof() and self.c.cur().type != .punct_rbrace) _ = self.c.advance();
@@ -336,7 +1021,6 @@ const Stripper = struct {
                 if (self.c.cur().type == .punct_comma) {
                     end_pos = self.c.advance().end;
                 } else if (last_kept_comma) |comma| {
-                    // Trailing type specifier without a comma after it: also blank the comma before it.
                     self.blank(comma.start, comma.end);
                     last_kept_comma = null;
                 }
@@ -344,7 +1028,6 @@ const Stripper = struct {
                 total_specs += 1;
                 type_specs += 1;
             } else {
-                // Value specifier: `foo` or `foo as bar` or `"a" as b`
                 _ = self.c.advance();
                 if (self.c.isIdent("as")) {
                     _ = self.c.advance();
@@ -363,14 +1046,11 @@ const Stripper = struct {
         return total_specs > 0 and type_specs == total_specs;
     }
 
-    /// True if cursor is on `type <name>` inside `{ ... }` (and NOT `{ type }` or `{ type as x }`).
     fn isInlineTypeSpecifier(self: *const Stripper) bool {
         if (!self.c.isIdent("type")) return false;
         const next = self.c.peek(1);
         if (next.type == .punct_comma or next.type == .punct_rbrace or next.type == .eof) return false;
         if (next.isIdent(self.source, "as")) {
-            // `{ type as foo }` is renaming value `type` to `foo`, UNLESS followed by `as`:
-            // `{ type as as foo }` means type specifier named `as` aliased to `foo`.
             return self.c.peek(2).isIdent(self.source, "as");
         }
         return true;
@@ -380,7 +1060,6 @@ const Stripper = struct {
         const saved = self.c.pos;
         _ = self.c.advance(); // 'interface'
 
-        // Must be followed by identifier on the same line (otherwise `interface\n...` is a JS ident).
         if (self.c.cur().type != .identifier or self.c.cur().had_lt) {
             self.c.pos = saved;
             return false;
@@ -452,21 +1131,18 @@ const Stripper = struct {
             return false;
         }
 
-        // `declare interface ...`
         if (next.isIdent(self.source, "interface")) {
             if (self.tryStripInterface(decl_start)) return true;
             self.c.pos = saved;
             return false;
         }
 
-        // `declare type ...`
         if (next.isIdent(self.source, "type")) {
             if (self.tryStripTypeAlias(decl_start)) return true;
             self.c.pos = saved;
             return false;
         }
 
-        // `declare global { ... }`, `declare namespace Foo { ... }`, `declare module "x" { ... }` / `declare module "x";`
         if (next.isIdent(self.source, "global") or next.isIdent(self.source, "namespace") or next.isIdent(self.source, "module")) {
             _ = self.c.advance();
             while (!self.c.isEof() and self.c.cur().type != .punct_lbrace and self.c.cur().type != .punct_semi) {
@@ -481,7 +1157,6 @@ const Stripper = struct {
             return true;
         }
 
-        // `declare [abstract] class Foo ... { ... }`
         if (next.type == .keyword_class or (next.isIdent(self.source, "abstract") and self.c.peek(1).type == .keyword_class)) {
             while (!self.c.isEof() and self.c.cur().type != .punct_lbrace) {
                 _ = self.c.advance();
@@ -494,7 +1169,6 @@ const Stripper = struct {
             return true;
         }
 
-        // `declare [const] enum Foo { ... }` (ambient enum — erasable!)
         if (next.isIdent(self.source, "enum") or (next.type == .keyword_const and self.c.peek(1).isIdent(self.source, "enum"))) {
             while (!self.c.isEof() and self.c.cur().type != .punct_lbrace) {
                 _ = self.c.advance();
@@ -507,7 +1181,6 @@ const Stripper = struct {
             return true;
         }
 
-        // `declare [async] function foo<T>(...): Ret;`
         if (next.type == .keyword_function or (next.isIdent(self.source, "async") and self.c.peek(1).type == .keyword_function)) {
             if (next.isIdent(self.source, "async")) _ = self.c.advance();
             _ = self.c.advance(); // 'function'
@@ -523,7 +1196,6 @@ const Stripper = struct {
             return true;
         }
 
-        // `declare const/let/var x: T, y: U;`
         if (next.type == .keyword_const or next.type == .keyword_var or next.isIdent(self.source, "let")) {
             _ = self.c.advance();
             while (!self.c.isEof()) {
@@ -555,7 +1227,6 @@ const Stripper = struct {
         if (self.c.isIdent("from")) {
             _ = self.c.advance();
             if (self.c.cur().type == .string_literal) _ = self.c.advance();
-            // Optional import attributes: `with { type: "json" }`
             if (self.c.cur().type == .keyword_with and self.c.peek(1).type == .punct_lbrace) {
                 _ = self.c.advance();
                 _ = type_skip.skipBalanced(&self.c, .punct_lbrace, .punct_rbrace);
@@ -567,6 +1238,60 @@ const Stripper = struct {
         if (self.c.cur().type == .punct_semi) _ = self.c.advance();
     }
 };
+
+fn isTsMemberModifier(tok: Tok, source: []const u8) bool {
+    return tok.isIdent(source, "public") or
+        tok.isIdent(source, "private") or
+        tok.isIdent(source, "protected") or
+        tok.isIdent(source, "readonly") or
+        tok.isIdent(source, "override") or
+        tok.isIdent(source, "abstract") or
+        tok.isIdent(source, "declare");
+}
+
+fn isParamPropModifier(tok: Tok, source: []const u8) bool {
+    return tok.isIdent(source, "public") or
+        tok.isIdent(source, "private") or
+        tok.isIdent(source, "protected") or
+        tok.isIdent(source, "readonly") or
+        tok.isIdent(source, "override");
+}
+
+fn canEndExpr(tt: TokenType) bool {
+    return switch (tt) {
+        .identifier,
+        .private_identifier,
+        .numeric_literal,
+        .bigint_literal,
+        .string_literal,
+        .template_no_substitution,
+        .template_tail,
+        .regex_literal,
+        .keyword_true,
+        .keyword_false,
+        .keyword_null,
+        .keyword_this,
+        .keyword_super,
+        .punct_rparen,
+        .punct_rbracket,
+        .punct_rbrace,
+        .punct_bang,
+        => true,
+        else => false,
+    };
+}
+
+fn canPrecedeTypeArgs(tt: TokenType) bool {
+    return switch (tt) {
+        .identifier,
+        .private_identifier,
+        .punct_rparen,
+        .punct_rbracket,
+        .keyword_super,
+        => true,
+        else => false,
+    };
+}
 
 fn canEndStmtBeforeNewline(tt: TokenType) bool {
     return switch (tt) {
@@ -592,6 +1317,41 @@ fn canEndStmtBeforeNewline(tt: TokenType) bool {
         .punct_rbrace,
         .punct_plusplus,
         .punct_minusminus,
+        => true,
+        else => false,
+    };
+}
+
+fn continuesExprAfterNewline(tt: TokenType) bool {
+    return switch (tt) {
+        .punct_dot,
+        .punct_question_dot,
+        .punct_question,
+        .punct_colon,
+        .punct_ampamp,
+        .punct_pipepipe,
+        .punct_question_question,
+        .punct_plus,
+        .punct_minus,
+        .punct_star,
+        .punct_slash,
+        .punct_percent,
+        .punct_starstar,
+        .punct_eq,
+        .punct_ne,
+        .punct_eqeqeq,
+        .punct_noteqeq,
+        .punct_lt,
+        .punct_gt,
+        .punct_le,
+        .punct_ge,
+        .punct_amp,
+        .punct_pipe,
+        .punct_caret,
+        .punct_shl,
+        .punct_shr,
+        .punct_ushr,
+        .keyword_instanceof,
         => true,
         else => false,
     };

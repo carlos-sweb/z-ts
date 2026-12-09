@@ -2,7 +2,18 @@
 
 Fast TypeScript *type-stripping* pre-processor in Zig, built on [`z-lexer`](https://github.com/carlos-sweb/z-lexer).
 
-Designed for [`z-run`](https://github.com/carlos-sweb/z-run): strips erasable TypeScript syntax by blanking type spans with ASCII spaces while preserving `\n` / `\r` 1:1, so runtime line and column numbers stay intact with zero source maps and zero changes to `z-interpreter`.
+Designed for [`z-run`](https://github.com/carlos-sweb/z-run): blanks erasable TypeScript syntax with ASCII spaces while preserving `\n` and `\r` 1:1, so runtime line and column numbers match the original `.ts` file with zero source maps and zero changes to `z-interpreter`.
+
+## Supported syntax (erasable TypeScript, Node 22+ semantics)
+
+- Type annotations on `const`/`let`/`var` (including `!:` definite assignment, destructuring, `for`-loops), parameters (`?`, `...rest`, `this: Ctx`, defaults), return types, type predicates (`x is T`, `asserts x`), and `catch (e: unknown)`
+- `interface`, `type` aliases (unions, intersections, generics, conditionals, mapped/tuple/function/template types), `declare` statements
+- `import type` / `export type` and inline `type` specifiers (`import { type A, b }`, eliding all-type imports/exports)
+- Function and method overload signatures
+- Generic type parameters (`<T extends U = V>`) on functions, arrow functions, classes, and methods; generic type arguments on calls, `new`, and tagged templates
+- `as Type`, `as const`, `satisfies Type`, postfix non-null assertion `!`
+- Classes: `abstract`, `implements`, member modifiers (`public`/`private`/`protected`/`readonly`/`override`/`abstract`/`declare`), typed/optional/definite fields, index signatures
+- Non-erasable syntax (`enum`, `namespace`, `import =`, `export =`, constructor parameter properties) returns `error.UnsupportedSyntax` with exact line/column `Diagnostic`
 
 ## Requirements
 
@@ -19,6 +30,9 @@ zig build test
 ```zig
 const zts = @import("zts");
 
-const js = try zts.stripTypes(allocator, ts_source);
+var diag: zts.Diagnostic = .{};
+const js = try zts.stripTypesWithOptions(allocator, ts_source, .{
+    .diagnostic = &diag,
+});
 defer allocator.free(js);
 ```

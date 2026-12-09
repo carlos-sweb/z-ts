@@ -167,6 +167,150 @@ pub fn skipAngleList(c: *Cursor) bool {
     return false;
 }
 
+/// Strict variant of `skipAngleList` for ambiguous expression contexts
+/// (`<Type>expr` assertions, `fn<T>(...)` calls, and `const f = box<T>;`
+/// instantiation expressions): rejects JS value-only operators (`&&`, `||`,
+/// `==`, `!=`, `===`, `!==`, `<=`, `>=`, `*`, `/`, `%`, `**`, `^`, `++`, `--`,
+/// `+=`, etc.) at top level inside `<...>`, and rejects empty `<>`.
+pub fn skipAngleListStrict(c: *Cursor) bool {
+    if (c.cur().type != .punct_lt) return false;
+    const saved = c.pos;
+    _ = c.advance(); // '<'
+
+    // Reject empty `<>`
+    if (c.cur().type == .punct_gt) {
+        c.pos = saved;
+        return false;
+    }
+
+    var angle_depth: usize = 1;
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    var brace_depth: usize = 0;
+
+    while (!c.isEof()) {
+        const tt = c.cur().type;
+        const at_top = (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0);
+        switch (tt) {
+            .punct_lparen => {
+                paren_depth += 1;
+                _ = c.advance();
+            },
+            .punct_rparen => {
+                if (paren_depth == 0) {
+                    c.pos = saved;
+                    return false;
+                }
+                paren_depth -= 1;
+                _ = c.advance();
+            },
+            .punct_lbracket => {
+                bracket_depth += 1;
+                _ = c.advance();
+            },
+            .punct_rbracket => {
+                if (bracket_depth == 0) {
+                    c.pos = saved;
+                    return false;
+                }
+                bracket_depth -= 1;
+                _ = c.advance();
+            },
+            .punct_lbrace => {
+                brace_depth += 1;
+                _ = c.advance();
+            },
+            .punct_rbrace => {
+                if (brace_depth == 0) {
+                    c.pos = saved;
+                    return false;
+                }
+                brace_depth -= 1;
+                _ = c.advance();
+            },
+            .punct_lt => {
+                if (at_top) angle_depth += 1;
+                _ = c.advance();
+            },
+            .punct_gt => {
+                _ = c.advance();
+                if (at_top) {
+                    angle_depth -= 1;
+                    if (angle_depth == 0) return true;
+                }
+            },
+            .punct_shr => {
+                _ = c.advance();
+                if (at_top) {
+                    if (angle_depth <= 2) return true;
+                    angle_depth -= 2;
+                }
+            },
+            .punct_ushr => {
+                _ = c.advance();
+                if (at_top) {
+                    if (angle_depth <= 3) return true;
+                    angle_depth -= 3;
+                }
+            },
+            .punct_semi,
+            .punct_ampamp,
+            .punct_pipepipe,
+            .punct_question_question,
+            .punct_eq,
+            .punct_ne,
+            .punct_eqeqeq,
+            .punct_noteqeq,
+            .punct_le,
+            .punct_ge,
+            .punct_star,
+            .punct_slash,
+            .punct_percent,
+            .punct_starstar,
+            .punct_caret,
+            .punct_plusplus,
+            .punct_minusminus,
+            .punct_shl,
+            .punct_plus_assign,
+            .punct_minus_assign,
+            .punct_star_assign,
+            .punct_slash_assign,
+            .punct_percent_assign,
+            .punct_starstar_assign,
+            .punct_amp_assign,
+            .punct_pipe_assign,
+            .punct_caret_assign,
+            .punct_ampamp_assign,
+            .punct_pipepipe_assign,
+            .punct_question_question_assign,
+            => {
+                if (at_top) {
+                    c.pos = saved;
+                    return false;
+                }
+                _ = c.advance();
+            },
+            .punct_plus, .punct_minus => {
+                if (at_top) {
+                    // Only allow +/- immediately before a numeric/bigint literal type (`-1`, `+1`).
+                    const nxt = c.peek(1).type;
+                    if (nxt != .numeric_literal and nxt != .bigint_literal) {
+                        c.pos = saved;
+                        return false;
+                    }
+                }
+                _ = c.advance();
+            },
+            else => {
+                _ = c.advance();
+            },
+        }
+    }
+
+    c.pos = saved;
+    return false;
+}
+
 /// Skips a full TypeScript type expression:
 /// - unions (`|`), intersections (`&`), leading `|` / `&`
 /// - conditional types (`T extends U ? X : Y`)

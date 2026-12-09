@@ -65,11 +65,19 @@ const Stripper = struct {
             }
         }
 
-        // Variable declarations: `const`, `var`, `let` (at stmt start or inside `for (...)`).
+        // Variable declarations: `const`, `var`, `let`, `using`, `await using`
         if (tok.type == .keyword_const or tok.type == .keyword_var or
-            (tok.isIdent(self.source, "let") and self.isLetDeclStart()))
+            (tok.isIdent(self.source, "let") and self.isLetDeclStart()) or
+            (tok.isIdent(self.source, "using") and self.isUsingDeclStart()))
         {
             // Non-erasable `const enum` at statement start was already caught in tryStripStatement.
+            try self.stripVarDeclaration();
+            return self.c.prev().type == .punct_semi or self.c.cur().had_lt;
+        }
+        if (tok.isIdent(self.source, "await") and self.c.peek(1).isIdent(self.source, "using") and
+            !self.c.peek(1).had_lt and self.c.peek(2).type == .identifier and !self.c.peek(2).had_lt)
+        {
+            _ = self.c.advance(); // 'await'
             try self.stripVarDeclaration();
             return self.c.prev().type == .punct_semi or self.c.cur().had_lt;
         }
@@ -85,6 +93,15 @@ const Stripper = struct {
             _ = self.c.advance(); // 'async'
             try self.stripFunction(start, stmt_start);
             return stmt_start and (self.c.prev().type == .punct_semi or self.c.prev().type == .punct_rbrace);
+        }
+        // `async <T>(x: T): Promise<T> => ...`
+        if (tok.isIdent(self.source, "async") and self.c.peek(1).type == .punct_lt and !self.c.peek(1).had_lt) {
+            const saved = self.c.pos;
+            _ = self.c.advance(); // 'async'
+            if (try self.tryStripGenericArrowFunction()) {
+                return false;
+            }
+            self.c.pos = saved;
         }
 
         // `catch (e: unknown)`
@@ -137,13 +154,25 @@ const Stripper = struct {
             return false;
         }
 
-        // Generic arrow function `<T>(x: T): T => ...` or generic call/new/tagged-template `fn<T>(...)`
+        // Object literal `{ ... }` in expression position (for typed methods/getters/setters)
+        if (tok.type == .punct_lbrace and !stmt_start and self.c.pos > 0 and isObjectLiteralContext(self.c.prev().type)) {
+            try self.stripObjectLiteral();
+            return false;
+        }
+
+        // Generic arrow function `<T>(x: T): T => ...`,
+        // generic call/new/tagged-template/instantiation `fn<T>(...)` / `box<T>;`,
+        // or legacy angle-bracket type assertion `<Type>expr`.
         if (tok.type == .punct_lt) {
             if (try self.tryStripGenericArrowFunction()) {
                 return false;
             }
             if (!tok.had_lt and self.c.pos > 0 and canPrecedeTypeArgs(self.c.prev().type)) {
                 if (self.tryStripCallTypeArgs()) {
+                    return false;
+                }
+            } else if (self.c.pos == 0 or canPrecedeAngleAssertion(self.c.prev().type)) {
+                if (self.tryStripAngleAssertion()) {
                     return false;
                 }
             }
@@ -164,6 +193,14 @@ const Stripper = struct {
         const next = self.c.peek(1);
         if (next.had_lt) return false;
         return next.type == .identifier or next.type == .punct_lbrace or next.type == .punct_lbracket;
+    }
+
+    /// True if `using` at cursor starts an ES2025 `using x: T = ...` declaration.
+    fn isUsingDeclStart(self: *const Stripper) bool {
+        if (self.c.pos > 0 and self.c.prev().type == .punct_dot) return false;
+        const next = self.c.peek(1);
+        if (next.had_lt) return false;
+        return next.type == .identifier;
     }
 
     fn tryStripStatement(self: *Stripper) zts.StripError!bool {
@@ -435,26 +472,138 @@ const Stripper = struct {
     }
 
     /// Checks whether `<T, U>` at cursor is a type-argument list on a call, `new`,
-    /// or tagged template (`fn<T>(...)`, `new Map<K, V>()`, `` tag<T>`...` ``, `fn<T>?.()`).
+    /// tagged template (`fn<T>(...)`, `new Map<K, V>()`, `` tag<T>`...` ``, `fn<T>?.()`),
+    /// or TypeScript 4.7+ instantiation expression (`const f = makeBox<number>;`).
     fn tryStripCallTypeArgs(self: *Stripper) bool {
         const saved = self.c.pos;
         const lt_start = self.c.cur().start;
-        if (!type_skip.skipAngleList(&self.c)) {
+        if (!type_skip.skipAngleListStrict(&self.c)) {
             self.c.pos = saved;
             return false;
         }
         const lt_end = self.c.prev().end;
-        const after = self.c.cur().type;
-        const is_call_args = after == .punct_lparen or
-            after == .template_no_substitution or
-            after == .template_head or
-            (after == .punct_question_dot and self.c.peek(1).type == .punct_lparen);
-        if (is_call_args) {
+        const after = self.c.cur();
+        const is_type_args = after.type == .punct_lparen or
+            after.type == .template_no_substitution or
+            after.type == .template_head or
+            (after.type == .punct_question_dot and self.c.peek(1).type == .punct_lparen) or
+            // Instantiation expression terminators (`const f = fn<number>;`, `[fn<number>]`, `fn<number>.bind(...)`)
+            after.type == .punct_semi or
+            after.type == .punct_comma or
+            after.type == .punct_rparen or
+            after.type == .punct_rbracket or
+            after.type == .punct_rbrace or
+            after.type == .punct_dot or
+            after.type == .eof or
+            after.had_lt;
+        if (is_type_args) {
             self.blank(lt_start, lt_end);
             return true;
         }
         self.c.pos = saved;
         return false;
+    }
+
+    /// Checks whether `<Type>expr` at cursor is a legacy angle-bracket type assertion.
+    fn tryStripAngleAssertion(self: *Stripper) bool {
+        const saved = self.c.pos;
+        const lt_start = self.c.cur().start;
+        if (!type_skip.skipAngleListStrict(&self.c)) {
+            self.c.pos = saved;
+            return false;
+        }
+        const lt_end = self.c.prev().end;
+        const after = self.c.cur();
+        if (!after.had_lt and canStartUnaryExpr(after.type)) {
+            self.blank(lt_start, lt_end);
+            return true;
+        }
+        self.c.pos = saved;
+        return false;
+    }
+
+    /// Strips typed method/getter/setter signatures inside an object literal `{ ... }`.
+    fn stripObjectLiteral(self: *Stripper) zts.StripError!void {
+        if (self.c.cur().type != .punct_lbrace) return;
+        _ = self.c.advance(); // '{'
+
+        while (!self.c.isEof() and self.c.cur().type != .punct_rbrace) {
+            if (self.c.cur().type == .punct_comma) {
+                _ = self.c.advance();
+                continue;
+            }
+
+            // Spread property `...expr`
+            if (self.c.cur().type == .punct_ellipsis) {
+                _ = self.c.advance();
+                try self.stripExprUntil(&.{ .punct_comma, .punct_rbrace });
+                continue;
+            }
+
+            // Optional `async` / `get` / `set` / `*` before a method name
+            if (self.c.isIdent("async") and self.isFollowedByMemberName()) {
+                _ = self.c.advance();
+            }
+            if ((self.c.isIdent("get") or self.c.isIdent("set")) and self.isFollowedByMemberName()) {
+                _ = self.c.advance();
+            }
+            if (self.c.cur().type == .punct_star) {
+                _ = self.c.advance();
+            }
+
+            // Property / method key
+            switch (self.c.cur().type) {
+                .identifier, .string_literal, .numeric_literal => _ = self.c.advance(),
+                .punct_lbracket => {
+                    _ = self.c.advance();
+                    try self.stripExprUntil(&.{.punct_rbracket});
+                    if (self.c.cur().type == .punct_rbracket) _ = self.c.advance();
+                },
+                else => {
+                    // Keywords used as property names (`{ default: 1, return() {} }`)
+                    _ = self.c.advance();
+                },
+            }
+
+            // Method shorthand: optional `<T>`, then `(params)[: Ret] { body }`
+            const maybe_lt_saved = self.c.pos;
+            if (self.c.cur().type == .punct_lt) {
+                const lt_start = self.c.cur().start;
+                if (type_skip.skipAngleList(&self.c) and self.c.cur().type == .punct_lparen) {
+                    self.blank(lt_start, self.c.prev().end);
+                } else {
+                    self.c.pos = maybe_lt_saved;
+                }
+            }
+
+            if (self.c.cur().type == .punct_lparen) {
+                try self.stripParamList();
+                if (self.c.cur().type == .punct_colon) {
+                    const colon_start = self.c.advance().start;
+                    _ = type_skip.skipType(&self.c);
+                    self.blank(colon_start, self.c.prev().end);
+                }
+                if (self.c.cur().type == .punct_lbrace) {
+                    try self.stripBlock();
+                }
+                continue;
+            }
+
+            // Normal `key: value` property
+            if (self.c.cur().type == .punct_colon) {
+                _ = self.c.advance(); // ':'
+                try self.stripExprUntil(&.{ .punct_comma, .punct_rbrace });
+                continue;
+            }
+
+            // Shorthand property `{ a }` or `{ a = default }` (destructuring default)
+            if (self.c.cur().type == .punct_assign) {
+                _ = self.c.advance();
+                try self.stripExprUntil(&.{ .punct_comma, .punct_rbrace });
+            }
+        }
+
+        if (self.c.cur().type == .punct_rbrace) _ = self.c.advance();
     }
 
     // ===== Phase 3: Classes & Class Members =====
@@ -551,10 +700,10 @@ const Stripper = struct {
             var is_ambient_or_abstract = false;
 
             // Strip TS member modifiers (`public`, `private`, `protected`, `readonly`,
-            // `override`, `abstract`, `declare`, `accessor`) while keeping JS `static`/`async`.
+            // `override`, `abstract`, `declare`) while keeping JS `static`/`async`/`accessor`.
             while (!self.c.isEof()) {
                 const m = self.c.cur();
-                if (m.isIdent(self.source, "static") or m.isIdent(self.source, "async")) {
+                if (m.isIdent(self.source, "static") or m.isIdent(self.source, "async") or m.isIdent(self.source, "accessor")) {
                     if (self.isFollowedByMemberName()) {
                         _ = self.c.advance();
                         continue;
@@ -771,6 +920,10 @@ const Stripper = struct {
                 continue;
             }
             if (tt == .punct_lbrace) {
+                if (self.c.pos > 0 and isObjectLiteralContext(self.c.prev().type)) {
+                    try self.stripObjectLiteral();
+                    continue;
+                }
                 brace_depth += 1;
                 _ = self.c.advance();
                 continue;
@@ -1276,6 +1429,85 @@ fn canEndExpr(tt: TokenType) bool {
         .punct_rbracket,
         .punct_rbrace,
         .punct_bang,
+        => true,
+        else => false,
+    };
+}
+
+fn isObjectLiteralContext(prev: TokenType) bool {
+    return switch (prev) {
+        .punct_assign,
+        .punct_lparen,
+        .punct_lbracket,
+        .punct_comma,
+        .punct_colon,
+        .punct_question,
+        .punct_ampamp,
+        .punct_pipepipe,
+        .punct_question_question,
+        .keyword_return,
+        .keyword_throw,
+        .keyword_yield,
+        .keyword_default,
+        => true,
+        else => false,
+    };
+}
+
+fn canPrecedeAngleAssertion(prev: TokenType) bool {
+    return switch (prev) {
+        .punct_assign,
+        .punct_plus_assign,
+        .punct_minus_assign,
+        .punct_lparen,
+        .punct_lbracket,
+        .punct_comma,
+        .punct_colon,
+        .punct_question,
+        .punct_arrow,
+        .punct_ampamp,
+        .punct_pipepipe,
+        .punct_question_question,
+        .punct_plus,
+        .punct_minus,
+        .punct_bang,
+        .punct_semi,
+        .punct_lbrace,
+        .keyword_return,
+        .keyword_throw,
+        .keyword_yield,
+        .keyword_typeof,
+        .keyword_void,
+        .keyword_default,
+        => true,
+        else => false,
+    };
+}
+
+fn canStartUnaryExpr(tt: TokenType) bool {
+    return switch (tt) {
+        .identifier,
+        .private_identifier,
+        .numeric_literal,
+        .bigint_literal,
+        .string_literal,
+        .template_no_substitution,
+        .template_head,
+        .keyword_true,
+        .keyword_false,
+        .keyword_null,
+        .keyword_this,
+        .keyword_super,
+        .keyword_new,
+        .keyword_typeof,
+        .keyword_void,
+        .punct_lparen,
+        .punct_lbracket,
+        .punct_lbrace,
+        .punct_bang,
+        .punct_tilde,
+        .punct_plus,
+        .punct_minus,
         => true,
         else => false,
     };

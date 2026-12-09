@@ -1,0 +1,21 @@
+.{
+    .name = .zts,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0x2478a8e0eadadb31,
+    .description = "Fast TypeScript type-stripping pre-processor (erasable syntax, 1:1 line preservation) in Zig",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src/",
+        "tests/",
+        "mise.toml",
+        "README.md",
+    },
+    .dependencies = .{
+        .zlexer = .{
+            .url = "https://github.com/carlos-sweb/z-lexer/archive/refs/tags/v0.1.9.tar.gz",
+            .hash = "zlexer-0.1.9-MGWO9_X8AADtzQuh6F3A5mQjL63Py9zc5d9-MG05bjCq",
+        },
+    },
+}

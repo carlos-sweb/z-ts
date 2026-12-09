@@ -41,6 +41,7 @@ pub fn build(b: *std.Build) void {
     const test_files = [_][]const u8{
         "tests/strip_test.zig",
         "tests/node_parity_test.zig",
+        "tests/transform_test.zig",
     };
 
     inline for (test_files) |test_file| {

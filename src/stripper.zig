@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const zts = @import("zts.zig");
 const tokens_mod = @import("tokens.zig");
 const type_skip = @import("type_skip.zig");
+const transform = @import("transform.zig");
 
 const Tok = tokens_mod.Tok;
 const TokenType = tokens_mod.TokenType;
@@ -21,20 +22,32 @@ pub fn strip(allocator: Allocator, source: []const u8, options: zts.Options) zts
     errdefer allocator.free(out);
 
     var s: Stripper = .{
+        .allocator = allocator,
         .source = source,
         .out = out,
         .c = .{ .source = source, .tokens = toks, .pos = 0 },
         .options = options,
     };
+    defer {
+        for (s.patches.items) |p| allocator.free(p.text);
+        s.patches.deinit(allocator);
+    }
+
     try s.run();
-    return out;
+
+    if (s.patches.items.len == 0) return out;
+    const patched = try transform.applyPatches(allocator, out, s.patches.items);
+    allocator.free(out);
+    return patched;
 }
 
 const Stripper = struct {
+    allocator: Allocator,
     source: []const u8,
     out: []u8,
     c: Cursor,
     options: zts.Options,
+    patches: std.ArrayList(transform.Patch) = .empty,
 
     fn blank(self: *Stripper, start: usize, end: usize) void {
         zts.blankRange(self.out, start, end);
@@ -236,11 +249,22 @@ const Stripper = struct {
             if (self.options.erasable_only) {
                 return self.fail(error.UnsupportedSyntax, tok, "TypeScript 'enum' is not erasable syntax");
             }
+            const start = tok.start;
+            _ = self.c.advance(); // 'enum'
+            const js = try transform.emitEnum(self.allocator, &self.c, false, null);
+            try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
+            return true;
         }
         if (tok.type == .keyword_const and self.c.peek(1).isIdent(self.source, "enum") and !self.c.peek(1).had_lt) {
             if (self.options.erasable_only) {
                 return self.fail(error.UnsupportedSyntax, tok, "TypeScript 'const enum' is not erasable syntax");
             }
+            const start = tok.start;
+            _ = self.c.advance(); // 'const'
+            _ = self.c.advance(); // 'enum'
+            const js = try transform.emitEnum(self.allocator, &self.c, false, null);
+            try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
+            return true;
         }
 
         // Non-erasable: `namespace Foo { ... }` / `module Foo { ... }`
@@ -250,6 +274,11 @@ const Stripper = struct {
             if (self.options.erasable_only) {
                 return self.fail(error.UnsupportedSyntax, tok, "TypeScript 'namespace'/'module' is not erasable syntax");
             }
+            const start = tok.start;
+            _ = self.c.advance(); // 'namespace' / 'module'
+            const js = try transform.emitNamespace(self.allocator, &self.c, false, null);
+            try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
+            return true;
         }
 
         return false;
@@ -777,8 +806,11 @@ const Stripper = struct {
             }
 
             if (self.c.cur().type == .punct_lparen) {
+                var param_props: std.ArrayList([]const u8) = .empty;
+                defer param_props.deinit(self.allocator);
+
                 if (is_constructor) {
-                    try self.stripConstructorParamList();
+                    try self.stripConstructorParamList(&param_props);
                 } else {
                     try self.stripParamList();
                 }
@@ -788,6 +820,15 @@ const Stripper = struct {
                     self.blank(colon_start, self.c.prev().end);
                 }
                 if (self.c.cur().type == .punct_lbrace) {
+                    if (param_props.items.len > 0) {
+                        const insert_pos = transform.findConstructorInsertPos(self.c.tokens, self.c.pos);
+                        const assign_js = try transform.buildParamPropAssignments(self.allocator, param_props.items);
+                        try self.patches.append(self.allocator, .{
+                            .start = insert_pos,
+                            .end = insert_pos,
+                            .text = assign_js,
+                        });
+                    }
                     try self.stripBlock();
                 } else {
                     // Abstract method or method overload signature (no `{` body): blank entire member.
@@ -818,14 +859,16 @@ const Stripper = struct {
         if (self.c.cur().type == .punct_rbrace) _ = self.c.advance();
     }
 
-    /// Like `stripParamList`, but detects TypeScript parameter properties
-    /// (`constructor(public x: number)`) and rejects them in `erasable_only` mode.
-    fn stripConstructorParamList(self: *Stripper) zts.StripError!void {
+    /// Like `stripParamList`, but handles TypeScript parameter properties
+    /// (`constructor(public x: number)`): rejects them in `erasable_only` mode,
+    /// or strips the modifiers and records property names for `this.x = x;` injection.
+    fn stripConstructorParamList(self: *Stripper, param_props: *std.ArrayList([]const u8)) zts.StripError!void {
         if (self.c.cur().type != .punct_lparen) return;
         const saved = self.c.pos;
         _ = self.c.advance(); // '('
 
         var depth: usize = 0;
+        var seen_prop_mod = false;
         while (!self.c.isEof() and !(depth == 0 and self.c.cur().type == .punct_rparen)) {
             const t = self.c.cur();
             if (depth == 0 and isParamPropModifier(t, self.source)) {
@@ -834,12 +877,24 @@ const Stripper = struct {
                     if (self.options.erasable_only) {
                         return self.fail(error.UnsupportedSyntax, t, "TypeScript constructor parameter properties are not erasable syntax");
                     }
+                    self.blank(t.start, t.end);
+                    seen_prop_mod = true;
+                    _ = self.c.advance();
+                    continue;
                 }
+            }
+            if (depth == 0 and seen_prop_mod) {
+                if (t.type == .identifier) {
+                    try param_props.append(self.allocator, t.lexeme(self.source));
+                }
+                seen_prop_mod = false;
             }
             if (t.type == .punct_lparen or t.type == .punct_lbracket or t.type == .punct_lbrace) {
                 depth += 1;
             } else if (t.type == .punct_rparen or t.type == .punct_rbracket or t.type == .punct_rbrace) {
                 if (depth > 0) depth -= 1;
+            } else if (depth == 0 and t.type == .punct_comma) {
+                seen_prop_mod = false;
             }
             _ = self.c.advance();
         }
@@ -1039,16 +1094,34 @@ const Stripper = struct {
             if (self.options.erasable_only) {
                 return self.fail(error.UnsupportedSyntax, next, "TypeScript 'enum' is not erasable syntax");
             }
+            _ = self.c.advance(); // 'export'
+            _ = self.c.advance(); // 'enum'
+            const js = try transform.emitEnum(self.allocator, &self.c, true, null);
+            try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
+            return true;
         }
         if (next.type == .keyword_const and self.c.peek(2).isIdent(self.source, "enum") and !self.c.peek(2).had_lt) {
             if (self.options.erasable_only) {
                 return self.fail(error.UnsupportedSyntax, next, "TypeScript 'const enum' is not erasable syntax");
             }
+            _ = self.c.advance(); // 'export'
+            _ = self.c.advance(); // 'const'
+            _ = self.c.advance(); // 'enum'
+            const js = try transform.emitEnum(self.allocator, &self.c, true, null);
+            try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
+            return true;
         }
-        if (next.isIdent(self.source, "namespace") and self.c.peek(2).type == .identifier and !self.c.peek(2).had_lt) {
+        if ((next.isIdent(self.source, "namespace") or next.isIdent(self.source, "module")) and
+            self.c.peek(2).type == .identifier and !self.c.peek(2).had_lt)
+        {
             if (self.options.erasable_only) {
                 return self.fail(error.UnsupportedSyntax, next, "TypeScript 'namespace' is not erasable syntax");
             }
+            _ = self.c.advance(); // 'export'
+            _ = self.c.advance(); // 'namespace' / 'module'
+            const js = try transform.emitNamespace(self.allocator, &self.c, true, null);
+            try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
+            return true;
         }
 
         // `export = expr;` (CommonJS TS export assignment)

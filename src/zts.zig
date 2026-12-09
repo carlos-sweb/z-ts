@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const zlexer = @import("zlexer");
 const stripper = @import("stripper.zig");
 
-pub const version = "0.3.0";
+pub const version = "0.4.0";
 
 pub const StripError = error{
     OutOfMemory,
@@ -28,6 +28,13 @@ pub const Options = struct {
     /// properties) with `error.UnsupportedSyntax` (Node 22 `erasableSyntaxOnly`
     /// semantics).
     erasable_only: bool = true,
+    /// Automatically elide `import` bindings that are never referenced as runtime
+    /// values (e.g. `import { MyInterface, myFn } from './mod'` without `type`),
+    /// matching `tsc`/Bun/esbuild behavior. When `null` (default), enabled
+    /// automatically when `erasable_only == false` and disabled in strict Node
+    /// `erasable_only == true` mode. Side-effect imports (`import './a'`) and
+    /// empty imports (`import {} from './a'`) are never elided.
+    elide_unused_imports: ?bool = null,
     /// Optional diagnostic populated when returning an error.
     diagnostic: ?*Diagnostic = null,
 };

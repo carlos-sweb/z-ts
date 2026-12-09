@@ -31,9 +31,15 @@ pub fn strip(allocator: Allocator, source: []const u8, options: zts.Options) zts
     defer {
         for (s.patches.items) |p| allocator.free(p.text);
         s.patches.deinit(allocator);
+        s.declared_top_names.deinit(allocator);
     }
 
     try s.run();
+
+    const should_elide = options.elide_unused_imports orelse !options.erasable_only;
+    if (should_elide and s.has_value_imports) {
+        try elideUnusedImports(allocator, out, s.patches.items);
+    }
 
     if (s.patches.items.len == 0) return out;
     const patched = try transform.applyPatches(allocator, out, s.patches.items);
@@ -48,6 +54,9 @@ const Stripper = struct {
     c: Cursor,
     options: zts.Options,
     patches: std.ArrayList(transform.Patch) = .empty,
+    declared_top_names: std.StringHashMapUnmanaged(void) = .empty,
+    has_value_imports: bool = false,
+    top_level: bool = true,
 
     fn blank(self: *Stripper, start: usize, end: usize) void {
         zts.blankRange(self.out, start, end);
@@ -251,7 +260,11 @@ const Stripper = struct {
             }
             const start = tok.start;
             _ = self.c.advance(); // 'enum'
-            const js = try transform.emitEnum(self.allocator, &self.c, false, null);
+            const ename = self.c.cur().lexeme(self.source);
+            const already = self.top_level and self.declared_top_names.contains(ename);
+            if (self.top_level) try self.declared_top_names.put(self.allocator, ename, {});
+            const js = try transform.emitEnum(self.allocator, &self.c, false, null, already);
+            self.blank(start, self.c.prev().end);
             try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
             return true;
         }
@@ -262,7 +275,11 @@ const Stripper = struct {
             const start = tok.start;
             _ = self.c.advance(); // 'const'
             _ = self.c.advance(); // 'enum'
-            const js = try transform.emitEnum(self.allocator, &self.c, false, null);
+            const ename = self.c.cur().lexeme(self.source);
+            const already = self.top_level and self.declared_top_names.contains(ename);
+            if (self.top_level) try self.declared_top_names.put(self.allocator, ename, {});
+            const js = try transform.emitEnum(self.allocator, &self.c, false, null, already);
+            self.blank(start, self.c.prev().end);
             try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
             return true;
         }
@@ -276,7 +293,11 @@ const Stripper = struct {
             }
             const start = tok.start;
             _ = self.c.advance(); // 'namespace' / 'module'
-            const js = try transform.emitNamespace(self.allocator, &self.c, false, null);
+            const nname = self.c.cur().lexeme(self.source);
+            const already = self.top_level and self.declared_top_names.contains(nname);
+            if (self.top_level) try self.declared_top_names.put(self.allocator, nname, {});
+            const js = try transform.emitNamespace(self.allocator, &self.c, false, null, already);
+            self.blank(start, self.c.prev().end);
             try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
             return true;
         }
@@ -343,7 +364,7 @@ const Stripper = struct {
     fn stripFunction(self: *Stripper, decl_start: usize, allow_overload: bool) zts.StripError!void {
         _ = self.c.advance(); // 'function'
         if (self.c.cur().type == .punct_star) _ = self.c.advance(); // generator `*`
-        if (self.c.cur().type == .identifier) _ = self.c.advance(); // optional name
+        const fn_name: ?[]const u8 = if (self.c.cur().type == .identifier) self.c.advance().lexeme(self.source) else null;
 
         // Optional generic type parameters `<T extends U>`
         if (self.c.cur().type == .punct_lt) {
@@ -369,6 +390,10 @@ const Stripper = struct {
         if (allow_overload and self.c.cur().type != .punct_lbrace) {
             self.skipOptionalSemi();
             self.blank(decl_start, self.c.prev().end);
+            return;
+        }
+        if (allow_overload and self.top_level) {
+            if (fn_name) |n| try self.declared_top_names.put(self.allocator, n, {});
         }
     }
 
@@ -642,7 +667,8 @@ const Stripper = struct {
 
         // Optional class name
         if (self.c.cur().type == .identifier and !self.c.isIdent("extends") and !self.c.isIdent("implements")) {
-            _ = self.c.advance();
+            const cname = self.c.advance().lexeme(self.source);
+            if (self.top_level) try self.declared_top_names.put(self.allocator, cname, {});
         }
 
         // Optional class type params `<T extends U>`
@@ -906,6 +932,9 @@ const Stripper = struct {
     /// Recursively strips a `{ ... }` block statement / method body.
     fn stripBlock(self: *Stripper) zts.StripError!void {
         if (self.c.cur().type != .punct_lbrace) return;
+        const prev_top = self.top_level;
+        self.top_level = false;
+        defer self.top_level = prev_top;
         _ = self.c.advance(); // '{'
         var stmt_start = true;
         while (!self.c.isEof() and self.c.cur().type != .punct_rbrace) {
@@ -1096,7 +1125,11 @@ const Stripper = struct {
             }
             _ = self.c.advance(); // 'export'
             _ = self.c.advance(); // 'enum'
-            const js = try transform.emitEnum(self.allocator, &self.c, true, null);
+            const ename = self.c.cur().lexeme(self.source);
+            const already = self.top_level and self.declared_top_names.contains(ename);
+            if (self.top_level) try self.declared_top_names.put(self.allocator, ename, {});
+            const js = try transform.emitEnum(self.allocator, &self.c, true, null, already);
+            self.blank(start, self.c.prev().end);
             try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
             return true;
         }
@@ -1107,7 +1140,11 @@ const Stripper = struct {
             _ = self.c.advance(); // 'export'
             _ = self.c.advance(); // 'const'
             _ = self.c.advance(); // 'enum'
-            const js = try transform.emitEnum(self.allocator, &self.c, true, null);
+            const ename = self.c.cur().lexeme(self.source);
+            const already = self.top_level and self.declared_top_names.contains(ename);
+            if (self.top_level) try self.declared_top_names.put(self.allocator, ename, {});
+            const js = try transform.emitEnum(self.allocator, &self.c, true, null, already);
+            self.blank(start, self.c.prev().end);
             try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
             return true;
         }
@@ -1119,7 +1156,11 @@ const Stripper = struct {
             }
             _ = self.c.advance(); // 'export'
             _ = self.c.advance(); // 'namespace' / 'module'
-            const js = try transform.emitNamespace(self.allocator, &self.c, true, null);
+            const nname = self.c.cur().lexeme(self.source);
+            const already = self.top_level and self.declared_top_names.contains(nname);
+            if (self.top_level) try self.declared_top_names.put(self.allocator, nname, {});
+            const js = try transform.emitNamespace(self.allocator, &self.c, true, null, already);
+            self.blank(start, self.c.prev().end);
             try self.patches.append(self.allocator, .{ .start = start, .end = self.c.prev().end, .text = js });
             return true;
         }
@@ -1193,7 +1234,15 @@ const Stripper = struct {
         // `import { type A, b } from '...'`
         if (next.type == .punct_lbrace) {
             _ = self.c.advance(); // 'import'
-            return self.stripNamedSpecifierList(start, false);
+            const all_type = self.stripNamedSpecifierListInner();
+            self.skipOptionalFromClause();
+            self.skipOptionalSemi();
+            if (all_type) {
+                self.blank(start, self.c.prev().end);
+            } else {
+                self.has_value_imports = true;
+            }
+            return true;
         }
 
         // `import def, { type A, b } from '...'`
@@ -1207,7 +1256,13 @@ const Stripper = struct {
             }
             self.skipOptionalFromClause();
             self.skipOptionalSemi();
+            self.has_value_imports = true;
             return true;
+        }
+
+        // `import Def from '...'` or `import * as NS from '...'` (value imports eligible for elision)
+        if (next.type == .identifier or next.type == .punct_star) {
+            self.has_value_imports = true;
         }
 
         return false;
@@ -1660,4 +1715,197 @@ fn continuesExprAfterNewline(tt: TokenType) bool {
         => true,
         else => false,
     };
+}
+
+/// Automatically elides `import` bindings that are never referenced as runtime
+/// values anywhere in the stripped output `out` or transformed `patches`
+/// (e.g. `import { MyInterface, myFn } from './mod'` without the `type` keyword).
+/// Side-effect imports (`import './a'`) and empty imports (`import {} from './a'`)
+/// are never elided.
+fn elideUnusedImports(allocator: Allocator, out: []u8, patches: []const transform.Patch) zts.StripError!void {
+    const toks = try tokens_mod.tokenize(allocator, out);
+    defer allocator.free(toks);
+
+    const ImportSpan = struct { start_idx: usize, end_idx: usize };
+    var imports: std.ArrayList(ImportSpan) = .empty;
+    defer imports.deinit(allocator);
+
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    defer used.deinit(allocator);
+
+    var brace_depth: usize = 0;
+    var i: usize = 0;
+    while (i < toks.len and toks[i].type != .eof) : (i += 1) {
+        const t = toks[i];
+        if (brace_depth == 0 and t.type == .keyword_import) {
+            const nxt = toks[i + 1].type;
+            if (nxt != .punct_lparen and nxt != .punct_dot and nxt != .string_literal) {
+                const start_idx = i;
+                // Advance to end of import declaration (`from '...' [with {...}] [;]`).
+                i += 1;
+                var in_brace = false;
+                while (i < toks.len and toks[i].type != .eof) : (i += 1) {
+                    if (toks[i].type == .punct_lbrace) {
+                        in_brace = true;
+                    } else if (toks[i].type == .punct_rbrace) {
+                        in_brace = false;
+                    } else if (!in_brace and toks[i].isIdent(out, "from")) {
+                        i += 1;
+                        if (i < toks.len and toks[i].type == .string_literal) i += 1;
+                        if (i < toks.len and toks[i].type == .keyword_with and i + 1 < toks.len and toks[i + 1].type == .punct_lbrace) {
+                            i += 1;
+                            var wd: usize = 0;
+                            while (i < toks.len and toks[i].type != .eof) : (i += 1) {
+                                if (toks[i].type == .punct_lbrace) wd += 1 else if (toks[i].type == .punct_rbrace) {
+                                    wd -= 1;
+                                    if (wd == 0) {
+                                        i += 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (i < toks.len and toks[i].type == .punct_semi) i += 1;
+                        break;
+                    }
+                }
+                try imports.append(allocator, .{ .start_idx = start_idx, .end_idx = i });
+                if (i > 0) i -= 1; // compensate for loop `: (i += 1)`
+                continue;
+            }
+        }
+
+        if (t.type == .punct_lbrace) {
+            brace_depth += 1;
+        } else if (t.type == .punct_rbrace and brace_depth > 0) {
+            brace_depth -= 1;
+        } else if (t.type == .identifier) {
+            const is_member_prop = (i > 0 and toks[i - 1].type == .punct_dot);
+            if (!is_member_prop) {
+                try used.put(allocator, t.lexeme(out), {});
+            }
+        }
+    }
+
+    // Also count identifier references inside transformed patches (enum/namespace/param props).
+    for (patches) |p| {
+        const ptoks = try tokens_mod.tokenize(allocator, p.text);
+        defer allocator.free(ptoks);
+        for (ptoks, 0..) |pt, pi| {
+            if (pt.type == .identifier) {
+                const is_member_prop = (pi > 0 and ptoks[pi - 1].type == .punct_dot);
+                if (!is_member_prop) {
+                    try used.put(allocator, pt.lexeme(p.text), {});
+                }
+            }
+        }
+    }
+
+    for (imports.items) |imp| {
+        const stmt_start = toks[imp.start_idx].start;
+        const stmt_end = toks[imp.end_idx - 1].end;
+        var pos = imp.start_idx + 1; // past 'import'
+        if (pos >= imp.end_idx) continue;
+
+        var default_tok: ?Tok = null;
+        var default_comma: ?Tok = null;
+        var default_used = false;
+
+        if (toks[pos].type == .identifier) {
+            default_tok = toks[pos];
+            default_used = used.contains(toks[pos].lexeme(out));
+            pos += 1;
+            if (pos < imp.end_idx and toks[pos].type == .punct_comma) {
+                default_comma = toks[pos];
+                pos += 1;
+            }
+        }
+
+        // `* as NS`
+        if (pos < imp.end_idx and toks[pos].type == .punct_star) {
+            const star_start = toks[pos].start;
+            pos += 1; // '*'
+            if (pos < imp.end_idx and toks[pos].isIdent(out, "as")) pos += 1;
+            var ns_used = false;
+            var ns_end = star_start;
+            if (pos < imp.end_idx and toks[pos].type == .identifier) {
+                ns_used = used.contains(toks[pos].lexeme(out));
+                ns_end = toks[pos].end;
+            }
+            if (!ns_used and (default_tok == null or !default_used)) {
+                zts.blankRange(out, stmt_start, stmt_end);
+            } else if (!ns_used and default_comma != null) {
+                zts.blankRange(out, default_comma.?.start, ns_end);
+            } else if (ns_used and default_tok != null and !default_used and default_comma != null) {
+                zts.blankRange(out, default_tok.?.start, default_comma.?.end);
+            }
+            continue;
+        }
+
+        // `{ A, B as C, ... }`
+        if (pos < imp.end_idx and toks[pos].type == .punct_lbrace) {
+            const lbrace_tok = toks[pos];
+            pos += 1;
+            var total_specs: usize = 0;
+            var elided_specs: usize = 0;
+            var last_kept_comma: ?Tok = null;
+
+            while (pos < imp.end_idx and toks[pos].type != .punct_rbrace) {
+                const spec_start = toks[pos].start;
+                var local_name = toks[pos].lexeme(out);
+                pos += 1;
+                if (pos < imp.end_idx and toks[pos].isIdent(out, "as")) {
+                    pos += 1;
+                    if (pos < imp.end_idx and toks[pos].type != .punct_rbrace) {
+                        local_name = toks[pos].lexeme(out);
+                        pos += 1;
+                    }
+                }
+                const spec_end = toks[pos - 1].end;
+                total_specs += 1;
+
+                if (!used.contains(local_name)) {
+                    var end_pos = spec_end;
+                    if (pos < imp.end_idx and toks[pos].type == .punct_comma) {
+                        end_pos = toks[pos].end;
+                        pos += 1;
+                    } else if (last_kept_comma) |comma| {
+                        zts.blankRange(out, comma.start, comma.end);
+                        last_kept_comma = null;
+                    }
+                    zts.blankRange(out, spec_start, end_pos);
+                    elided_specs += 1;
+                } else {
+                    if (pos < imp.end_idx and toks[pos].type == .punct_comma) {
+                        last_kept_comma = toks[pos];
+                        pos += 1;
+                    } else {
+                        last_kept_comma = null;
+                    }
+                }
+            }
+            const rbrace_end = if (pos < imp.end_idx and toks[pos].type == .punct_rbrace) toks[pos].end else lbrace_tok.end;
+            const all_named_elided = (total_specs > 0 and elided_specs == total_specs);
+
+            if (default_tok == null) {
+                if (all_named_elided) {
+                    zts.blankRange(out, stmt_start, stmt_end);
+                }
+            } else {
+                if (!default_used and (total_specs == 0 or all_named_elided)) {
+                    zts.blankRange(out, stmt_start, stmt_end);
+                } else if (default_used and all_named_elided and default_comma != null) {
+                    zts.blankRange(out, default_comma.?.start, rbrace_end);
+                } else if (!default_used and default_comma != null) {
+                    zts.blankRange(out, default_tok.?.start, default_comma.?.end);
+                }
+            }
+            continue;
+        }
+
+        // Default-only import: `import Def from '...'`
+        if (default_tok != null and !default_used) {
+            zts.blankRange(out, stmt_start, stmt_end);
+        }
+    }
 }

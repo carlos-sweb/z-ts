@@ -96,3 +96,93 @@ test "Transform: erasable-only files produce identical 1:1 output even with eras
     try testing.expectEqual(src.len, out.len);
     try testing.expect(std.mem.indexOf(u8, out, "const x         = 42;") != null);
 }
+
+test "Transform: enum constant expression evaluator and auto-increment" {
+    const src =
+        \\enum Flags {
+        \\  A = 1 << 2,
+        \\  B = A | 1,
+        \\  C,
+        \\  D = (B + 1) * 2,
+        \\  E,
+        \\}
+    ;
+    const out = try transformTs(src);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "Flags[Flags[\"C\"] = 6] = \"C\";") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Flags[Flags[\"E\"] = 13] = \"E\";") != null);
+}
+
+test "Transform: declaration merging function/class + namespace omits duplicate var" {
+    const src =
+        \\function greet(name: string): string { return name; }
+        \\namespace greet {
+        \\  export const version: number = 2;
+        \\}
+        \\class Widget {}
+        \\namespace Widget {
+        \\  export const tag: string = "w";
+        \\}
+    ;
+    const out = try transformTs(src);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "var greet") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "var Widget") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "(function (greet)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "(function (Widget)") != null);
+}
+
+test "Transform: enum and namespace preserve trailing line count" {
+    const src =
+        \\enum E {
+        \\  A,
+        \\  B,
+        \\  C,
+        \\}
+        \\const line6 = 6;
+    ;
+    const out = try transformTs(src);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(std.mem.count(u8, src, "\n"), std.mem.count(u8, out, "\n"));
+    try testing.expect(std.mem.endsWith(u8, out, "\nconst line6 = 6;"));
+}
+
+test "Elision: unused type-only imports elided automatically without 'type' keyword" {
+    const src =
+        \\import { CfgType, loadConfig, Unused as Alias } from './config.ts';
+        \\import OnlyType from './only_type.ts';
+        \\import * as TypesNS from './types_ns.ts';
+        \\import './side_effect.ts';
+        \\import {} from './empty_effect.ts';
+        \\const cfg: CfgType = loadConfig();
+        \\const x: OnlyType = cfg as TypesNS.Foo;
+        \\console.log(cfg, x);
+    ;
+    const out = try transformTs(src);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(std.mem.count(u8, src, "\n"), std.mem.count(u8, out, "\n"));
+    // `loadConfig` stays, `CfgType` and `Unused as Alias` are elided.
+    try testing.expect(std.mem.indexOf(u8, out, "loadConfig") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "CfgType") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "Unused") == null);
+    // All-type default and namespace imports are completely elided.
+    try testing.expect(std.mem.indexOf(u8, out, "./only_type.ts") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "./types_ns.ts") == null);
+    // Side-effect imports are NEVER elided.
+    try testing.expect(std.mem.indexOf(u8, out, "import './side_effect.ts';") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "import {} from './empty_effect.ts';") != null);
+}
+
+test "Elision: imports referenced inside transformed enum/namespace are preserved" {
+    const src =
+        \\import { BASE, Helper, OnlyType } from './base.ts';
+        \\enum E { A = BASE }
+        \\namespace N { export const x: OnlyType = Helper(); }
+        \\console.log(E.A, N.x);
+    ;
+    const out = try transformTs(src);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "BASE") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Helper") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "OnlyType") == null);
+}

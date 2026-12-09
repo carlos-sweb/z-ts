@@ -1,6 +1,6 @@
 .{
     .name = .zts,
-    .version = "0.3.0",
+    .version = "0.4.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x2478a8e0eadadb31,
     .description = "Fast TypeScript type-stripping pre-processor (erasable syntax, 1:1 line preservation) in Zig",

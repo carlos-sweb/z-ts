@@ -48,6 +48,18 @@ pub fn applyPatches(allocator: Allocator, base: []const u8, patches: []Patch) Al
     return out.toOwnedSlice(allocator);
 }
 
+/// Pads `buf` with trailing `\n` characters so its newline count matches
+/// `orig_slice`, preserving 1:1 line numbers for all code following a transformed
+/// `enum` or `namespace` block without needing source maps.
+pub fn padNewlines(allocator: Allocator, buf: *std.ArrayList(u8), orig_slice: []const u8) Allocator.Error!void {
+    const orig_nl = std.mem.count(u8, orig_slice, "\n");
+    const cur_nl = std.mem.count(u8, buf.items, "\n");
+    if (orig_nl > cur_nl) {
+        const diff = orig_nl - cur_nl;
+        try buf.appendNTimes(allocator, '\n', diff);
+    }
+}
+
 /// Emits JavaScript IIFE code for `[export] [const] enum Name { ... }`.
 /// Assumes `c.cur()` is at the enum name identifier (after `enum`).
 /// Advances `c` past the closing `}` (and optional `;`).
@@ -56,7 +68,9 @@ pub fn emitEnum(
     c: *Cursor,
     is_export: bool,
     outer_ns: ?[]const u8,
+    already_declared: bool,
 ) zts.StripError![]u8 {
+    const decl_start = if (c.pos > 0) c.prev().start else c.cur().start;
     if (c.cur().type != .identifier) return error.UnexpectedToken;
     const enum_name = c.advance().lexeme(c.source);
 
@@ -69,23 +83,21 @@ pub fn emitEnum(
     var seen_members: std.ArrayList([]const u8) = .empty;
     defer seen_members.deinit(allocator);
 
-    if (outer_ns == null) {
-        if (is_export) {
+    var member_values: std.StringHashMapUnmanaged(i64) = .empty;
+    defer member_values.deinit(allocator);
+
+    if (!already_declared) {
+        if (outer_ns == null and is_export) {
             try out.appendSlice(allocator, "export var ");
         } else {
             try out.appendSlice(allocator, "var ");
         }
         try out.appendSlice(allocator, enum_name);
-        try out.appendSlice(allocator, "; (function (");
-        try out.appendSlice(allocator, enum_name);
-        try out.appendSlice(allocator, ") { ");
-    } else {
-        try out.appendSlice(allocator, "var ");
-        try out.appendSlice(allocator, enum_name);
-        try out.appendSlice(allocator, "; (function (");
-        try out.appendSlice(allocator, enum_name);
-        try out.appendSlice(allocator, ") { ");
+        try out.appendSlice(allocator, "; ");
     }
+    try out.appendSlice(allocator, "(function (");
+    try out.appendSlice(allocator, enum_name);
+    try out.appendSlice(allocator, ") { ");
 
     var next_num: i64 = 0;
     var has_next_num = true;
@@ -133,9 +145,11 @@ pub fn emitEnum(
                 try out.appendSlice(allocator, expr_slice);
                 try out.appendSlice(allocator, "; ");
             } else {
-                // Check if simple integer literal (optional leading `-` / `+`) for auto-increment.
-                if (parseSimpleInt(c.source, c.tokens[expr_tok_start..expr_tok_end])) |int_val| {
-                    next_num = int_val + 1;
+                // Evaluate constant integer expression (`1 << 2`, `A | 1`, `-1`, `(1 + 2) * 3`)
+                // so subsequent auto-incrementing members receive the exact TypeScript value.
+                if (evalConstEnumExpr(c.source, c.tokens[expr_tok_start..expr_tok_end], &member_values)) |int_val| {
+                    if (member_ident) |mi| try member_values.put(allocator, mi, int_val);
+                    next_num = int_val +% 1;
                     has_next_num = true;
                 } else {
                     has_next_num = false;
@@ -153,9 +167,11 @@ pub fn emitEnum(
             }
         } else {
             if (!has_next_num) return error.UnexpectedToken;
+            const cur_val = next_num;
+            if (member_ident) |mi| try member_values.put(allocator, mi, cur_val);
             var num_buf: [32]u8 = undefined;
-            const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{next_num}) catch unreachable;
-            next_num += 1;
+            const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{cur_val}) catch unreachable;
+            next_num +%= 1;
 
             try out.appendSlice(allocator, enum_name);
             try out.appendSlice(allocator, "[");
@@ -202,6 +218,9 @@ pub fn emitEnum(
         try out.appendSlice(allocator, " = {}));");
     }
 
+    if (outer_ns == null) {
+        try padNewlines(allocator, &out, c.source[decl_start..c.prev().end]);
+    }
     return out.toOwnedSlice(allocator);
 }
 
@@ -213,7 +232,9 @@ pub fn emitNamespace(
     c: *Cursor,
     is_export: bool,
     outer_ns: ?[]const u8,
+    already_declared: bool,
 ) zts.StripError![]u8 {
+    const decl_start = if (c.pos > 0) c.prev().start else c.cur().start;
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(allocator);
 
@@ -230,6 +251,7 @@ pub fn emitNamespace(
     if (!type_skip.skipBalanced(c, .punct_lbrace, .punct_rbrace)) return error.UnexpectedToken;
     const body_rbrace = c.prev();
     if (c.cur().type == .punct_semi) _ = c.advance();
+    const decl_end = c.prev().end;
 
     const inner_raw = c.source[body_lbrace.end..body_rbrace.start];
     const leaf_name = names.items[names.items.len - 1];
@@ -253,17 +275,21 @@ pub fn emitNamespace(
         var wrapped: std.ArrayList(u8) = .empty;
         errdefer wrapped.deinit(allocator);
 
-        if (is_outermost and parent_ns == null) {
-            if (is_export) {
-                try wrapped.appendSlice(allocator, "export var ");
+        const skip_var = is_outermost and already_declared;
+        if (!skip_var) {
+            if (is_outermost and parent_ns == null) {
+                if (is_export) {
+                    try wrapped.appendSlice(allocator, "export var ");
+                } else {
+                    try wrapped.appendSlice(allocator, "var ");
+                }
             } else {
                 try wrapped.appendSlice(allocator, "var ");
             }
-        } else {
-            try wrapped.appendSlice(allocator, "var ");
+            try wrapped.appendSlice(allocator, ns_name);
+            try wrapped.appendSlice(allocator, "; ");
         }
-        try wrapped.appendSlice(allocator, ns_name);
-        try wrapped.appendSlice(allocator, "; (function (");
+        try wrapped.appendSlice(allocator, "(function (");
         try wrapped.appendSlice(allocator, ns_name);
         try wrapped.appendSlice(allocator, ") {");
         try wrapped.appendSlice(allocator, current);
@@ -291,6 +317,10 @@ pub fn emitNamespace(
             try wrapped.appendSlice(allocator, " || (");
             try wrapped.appendSlice(allocator, ns_name);
             try wrapped.appendSlice(allocator, " = {}));");
+        }
+
+        if (is_outermost and outer_ns == null) {
+            try padNewlines(allocator, &wrapped, c.source[decl_start..decl_end]);
         }
 
         const next_buf = try wrapped.toOwnedSlice(allocator);
@@ -353,7 +383,7 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
             if (c.isIdent("enum") or (c.cur().type == .keyword_const and c.peek(1).isIdent(raw_body, "enum"))) {
                 if (c.cur().type == .keyword_const) _ = c.advance();
                 _ = c.advance(); // 'enum'
-                const enum_js = try emitEnum(allocator, &c, true, ns_name);
+                const enum_js = try emitEnum(allocator, &c, true, ns_name, false);
                 defer allocator.free(enum_js);
                 try out.appendSlice(allocator, enum_js);
                 seg_start = if (c.pos > 0) c.prev().end else raw_body.len;
@@ -363,7 +393,7 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
             // `export namespace Sub { ... }`
             if (c.isIdent("namespace") or c.isIdent("module")) {
                 _ = c.advance();
-                const ns_js = try emitNamespace(allocator, &c, true, ns_name);
+                const ns_js = try emitNamespace(allocator, &c, true, ns_name, false);
                 defer allocator.free(ns_js);
                 try out.appendSlice(allocator, ns_js);
                 seg_start = if (c.pos > 0) c.prev().end else raw_body.len;
@@ -552,16 +582,195 @@ fn appendQuotedKey(allocator: Allocator, out: *std.ArrayList(u8), raw_key: []con
     }
 }
 
-fn parseSimpleInt(source: []const u8, expr_toks: []const Tok) ?i64 {
-    if (expr_toks.len == 1 and expr_toks[0].type == .numeric_literal) {
-        return std.fmt.parseInt(i64, expr_toks[0].lexeme(source), 0) catch null;
-    }
-    if (expr_toks.len == 2 and (expr_toks[0].type == .punct_minus or expr_toks[0].type == .punct_plus) and expr_toks[1].type == .numeric_literal) {
-        const v = std.fmt.parseInt(i64, expr_toks[1].lexeme(source), 0) catch return null;
-        return if (expr_toks[0].type == .punct_minus) -v else v;
-    }
-    return null;
+/// Recursive-descent constant integer evaluator for TypeScript enum initializers:
+/// supports decimal/hex/bin/octal literals, references to previously evaluated
+/// members of the same enum, parentheses, unary `+`/`-`/`~`, and binary
+/// `|`, `^`, `&`, `<<`, `>>`, `>>>`, `+`, `-`, `*`, `/`, `%`, `**`.
+fn evalConstEnumExpr(
+    source: []const u8,
+    expr_toks: []const Tok,
+    members: *const std.StringHashMapUnmanaged(i64),
+) ?i64 {
+    if (expr_toks.len == 0) return null;
+    var p: ConstEval = .{ .source = source, .toks = expr_toks, .members = members };
+    const val = p.parseBitOr() orelse return null;
+    if (p.pos != expr_toks.len) return null;
+    return val;
 }
+
+const ConstEval = struct {
+    source: []const u8,
+    toks: []const Tok,
+    members: *const std.StringHashMapUnmanaged(i64),
+    pos: usize = 0,
+
+    fn peek(self: *const ConstEval) ?Tok {
+        return if (self.pos < self.toks.len) self.toks[self.pos] else null;
+    }
+
+    fn parseBitOr(self: *ConstEval) ?i64 {
+        var left = self.parseBitXor() orelse return null;
+        while (self.peek()) |t| {
+            if (t.type != .punct_pipe) break;
+            self.pos += 1;
+            const right = self.parseBitXor() orelse return null;
+            left = left | right;
+        }
+        return left;
+    }
+
+    fn parseBitXor(self: *ConstEval) ?i64 {
+        var left = self.parseBitAnd() orelse return null;
+        while (self.peek()) |t| {
+            if (t.type != .punct_caret) break;
+            self.pos += 1;
+            const right = self.parseBitAnd() orelse return null;
+            left = left ^ right;
+        }
+        return left;
+    }
+
+    fn parseBitAnd(self: *ConstEval) ?i64 {
+        var left = self.parseShift() orelse return null;
+        while (self.peek()) |t| {
+            if (t.type != .punct_amp) break;
+            self.pos += 1;
+            const right = self.parseShift() orelse return null;
+            left = left & right;
+        }
+        return left;
+    }
+
+    fn parseShift(self: *ConstEval) ?i64 {
+        var left = self.parseAddSub() orelse return null;
+        while (self.peek()) |t| {
+            switch (t.type) {
+                .punct_shl => {
+                    self.pos += 1;
+                    const right = self.parseAddSub() orelse return null;
+                    const sh: u5 = @truncate(@as(u64, @bitCast(right)));
+                    const l32: i32 = @truncate(left);
+                    left = @as(i64, l32 << sh);
+                },
+                .punct_shr => {
+                    self.pos += 1;
+                    const right = self.parseAddSub() orelse return null;
+                    const sh: u5 = @truncate(@as(u64, @bitCast(right)));
+                    const l32: i32 = @truncate(left);
+                    left = @as(i64, l32 >> sh);
+                },
+                .punct_ushr => {
+                    self.pos += 1;
+                    const right = self.parseAddSub() orelse return null;
+                    const sh: u5 = @truncate(@as(u64, @bitCast(right)));
+                    const l32: u32 = @truncate(@as(u64, @bitCast(left)));
+                    left = @as(i64, l32 >> sh);
+                },
+                else => break,
+            }
+        }
+        return left;
+    }
+
+    fn parseAddSub(self: *ConstEval) ?i64 {
+        var left = self.parseMulDiv() orelse return null;
+        while (self.peek()) |t| {
+            switch (t.type) {
+                .punct_plus => {
+                    self.pos += 1;
+                    left +%= self.parseMulDiv() orelse return null;
+                },
+                .punct_minus => {
+                    self.pos += 1;
+                    left -%= self.parseMulDiv() orelse return null;
+                },
+                else => break,
+            }
+        }
+        return left;
+    }
+
+    fn parseMulDiv(self: *ConstEval) ?i64 {
+        var left = self.parsePow() orelse return null;
+        while (self.peek()) |t| {
+            switch (t.type) {
+                .punct_star => {
+                    self.pos += 1;
+                    left *%= self.parsePow() orelse return null;
+                },
+                .punct_slash => {
+                    self.pos += 1;
+                    const right = self.parsePow() orelse return null;
+                    if (right == 0) return null;
+                    left = @divTrunc(left, right);
+                },
+                .punct_percent => {
+                    self.pos += 1;
+                    const right = self.parsePow() orelse return null;
+                    if (right == 0) return null;
+                    left = @rem(left, right);
+                },
+                else => break,
+            }
+        }
+        return left;
+    }
+
+    fn parsePow(self: *ConstEval) ?i64 {
+        const base = self.parseUnary() orelse return null;
+        if (self.peek()) |t| {
+            if (t.type == .punct_starstar) {
+                self.pos += 1;
+                const exp = self.parsePow() orelse return null;
+                if (exp < 0 or exp > 62) return null;
+                return std.math.powi(i64, base, exp) catch null;
+            }
+        }
+        return base;
+    }
+
+    fn parseUnary(self: *ConstEval) ?i64 {
+        const t = self.peek() orelse return null;
+        switch (t.type) {
+            .punct_plus => {
+                self.pos += 1;
+                return self.parseUnary();
+            },
+            .punct_minus => {
+                self.pos += 1;
+                return -(self.parseUnary() orelse return null);
+            },
+            .punct_tilde => {
+                self.pos += 1;
+                return ~(self.parseUnary() orelse return null);
+            },
+            else => return self.parsePrimary(),
+        }
+    }
+
+    fn parsePrimary(self: *ConstEval) ?i64 {
+        const t = self.peek() orelse return null;
+        switch (t.type) {
+            .numeric_literal => {
+                self.pos += 1;
+                return std.fmt.parseInt(i64, t.lexeme(self.source), 0) catch null;
+            },
+            .identifier => {
+                self.pos += 1;
+                return self.members.get(t.lexeme(self.source));
+            },
+            .punct_lparen => {
+                self.pos += 1;
+                const v = self.parseBitOr() orelse return null;
+                const close = self.peek() orelse return null;
+                if (close.type != .punct_rparen) return null;
+                self.pos += 1;
+                return v;
+            },
+            else => return null,
+        }
+    }
+};
 
 fn appendQualifiedEnumExpr(
     allocator: Allocator,

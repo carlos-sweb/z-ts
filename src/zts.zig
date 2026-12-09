@@ -6,6 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zlexer = @import("zlexer");
+const stripper = @import("stripper.zig");
 
 pub const version = "0.1.0";
 
@@ -49,15 +50,7 @@ pub fn stripTypes(allocator: Allocator, source: []const u8) StripError![]u8 {
 
 /// Like `stripTypes`, with explicit `Options`.
 pub fn stripTypesWithOptions(allocator: Allocator, source: []const u8, options: Options) StripError![]u8 {
-    _ = options;
-    // Validate lexical structure via z-lexer (scaffold; stripping passes arrive in Phase 1-3).
-    var lexer = zlexer.Lexer.init(allocator, source);
-    while (true) {
-        var tok = lexer.nextToken(.regex_allowed) catch return error.LexError;
-        defer tok.deinit(allocator);
-        if (tok.type == .eof) break;
-    }
-    return try allocator.dupe(u8, source);
+    return stripper.strip(allocator, source, options);
 }
 
 /// Helper: blanks `buf[start..end]` with ASCII spaces while preserving `\n` and `\r`.

@@ -72,7 +72,9 @@ const Stripper = struct {
     fn run(self: *Stripper) zts.StripError!void {
         var stmt_start = true;
         while (!self.c.isEof()) {
+            const before = self.c.pos;
             stmt_start = try self.step(stmt_start);
+            if (self.c.pos == before) _ = self.c.advance();
         }
     }
 
@@ -154,17 +156,21 @@ const Stripper = struct {
             return true;
         }
 
-        // `as Type` / `as const` / `satisfies Type`
+        // `as Type` / `as const` / `satisfies Type` (including chains like `as const satisfies T`)
         if ((tok.isIdent(self.source, "as") or tok.isIdent(self.source, "satisfies")) and
             !tok.had_lt and self.c.pos > 0 and canEndExprAt(self.c.tokens, self.c.pos - 1))
         {
-            const op_start = self.c.advance().start;
-            if (tok.isIdent(self.source, "as") and self.c.cur().type == .keyword_const) {
-                _ = self.c.advance();
-                self.blank(op_start, self.c.prev().end);
-            } else {
-                _ = type_skip.skipType(&self.c);
-                self.blank(op_start, self.c.prev().end);
+            while (!self.c.isEof() and !self.c.cur().had_lt and
+                (self.c.isIdent("as") or self.c.isIdent("satisfies")))
+            {
+                const op_tok = self.c.advance();
+                if (op_tok.isIdent(self.source, "as") and self.c.cur().type == .keyword_const) {
+                    _ = self.c.advance();
+                    self.blank(op_tok.start, self.c.prev().end);
+                } else {
+                    _ = type_skip.skipType(&self.c);
+                    self.blank(op_tok.start, self.c.prev().end);
+                }
             }
             return false;
         }
@@ -286,10 +292,12 @@ const Stripper = struct {
             return true;
         }
 
-        // Non-erasable: `namespace Foo { ... }` / `module Foo { ... }`
+        // `namespace Foo { ... }` / `module Foo { ... }`
+        // Type-only / ambient-only namespaces are erasable even in `--strip-only` (Node parity).
         if ((tok.isIdent(self.source, "namespace") or tok.isIdent(self.source, "module")) and
             self.c.peek(1).type == .identifier and !self.c.peek(1).had_lt)
         {
+            if (self.tryStripTypeOnlyNamespace(tok.start)) return true;
             if (self.options.erasable_only) {
                 return self.fail(error.UnsupportedSyntax, tok, "TypeScript 'namespace'/'module' is not erasable syntax");
             }
@@ -340,11 +348,13 @@ const Stripper = struct {
     fn stripBindingPatternAndType(self: *Stripper, allow_definite_bang: bool) zts.StripError!void {
         try self.stripBindingPattern();
 
-        // Definite assignment assertion `let x!: number;`
-        if (allow_definite_bang and self.c.cur().type == .punct_bang and self.c.peek(1).type == .punct_colon) {
+        // Definite assignment assertion `let x!: number;` (or bare `let x!;` / `let x! = 1;`)
+        if (allow_definite_bang and self.c.cur().type == .punct_bang) {
             const bang_start = self.c.advance().start; // '!'
-            _ = self.c.advance(); // ':'
-            _ = type_skip.skipTypeAnnotation(&self.c);
+            if (self.c.cur().type == .punct_colon) {
+                _ = self.c.advance(); // ':'
+                _ = type_skip.skipTypeAnnotation(&self.c);
+            }
             self.blank(bang_start, self.c.prev().end);
             return;
         }
@@ -365,6 +375,7 @@ const Stripper = struct {
             .punct_lbrace => {
                 _ = self.c.advance(); // '{'
                 while (!self.c.isEof() and self.c.cur().type != .punct_rbrace) {
+                    const before = self.c.pos;
                     if (self.c.cur().type == .punct_comma) {
                         _ = self.c.advance();
                         continue;
@@ -372,6 +383,7 @@ const Stripper = struct {
                     if (self.c.cur().type == .punct_ellipsis) {
                         _ = self.c.advance();
                         try self.stripBindingPattern();
+                        if (self.c.pos == before) _ = self.c.advance();
                         continue;
                     }
                     // Property key (`ident`, `str`, `num`, `[computed]`, or keyword)
@@ -392,12 +404,14 @@ const Stripper = struct {
                         _ = self.c.advance();
                         try self.stripExprUntil(&.{ .punct_comma, .punct_rbrace });
                     }
+                    if (self.c.pos == before) _ = self.c.advance();
                 }
                 if (self.c.cur().type == .punct_rbrace) _ = self.c.advance();
             },
             .punct_lbracket => {
                 _ = self.c.advance(); // '['
                 while (!self.c.isEof() and self.c.cur().type != .punct_rbracket) {
+                    const before = self.c.pos;
                     if (self.c.cur().type == .punct_comma) {
                         _ = self.c.advance();
                         continue;
@@ -405,6 +419,7 @@ const Stripper = struct {
                     if (self.c.cur().type == .punct_ellipsis) {
                         _ = self.c.advance();
                         try self.stripBindingPattern();
+                        if (self.c.pos == before) _ = self.c.advance();
                         continue;
                     }
                     try self.stripBindingPattern();
@@ -412,6 +427,7 @@ const Stripper = struct {
                         _ = self.c.advance();
                         try self.stripExprUntil(&.{ .punct_comma, .punct_rbracket });
                     }
+                    if (self.c.pos == before) _ = self.c.advance();
                 }
                 if (self.c.cur().type == .punct_rbracket) _ = self.c.advance();
             },
@@ -424,7 +440,10 @@ const Stripper = struct {
     fn stripFunction(self: *Stripper, decl_start: usize, allow_overload: bool) zts.StripError!void {
         _ = self.c.advance(); // 'function'
         if (self.c.cur().type == .punct_star) _ = self.c.advance(); // generator `*`
-        const fn_name: ?[]const u8 = if (self.c.cur().type == .identifier) self.c.advance().lexeme(self.source) else null;
+        const fn_name: ?[]const u8 = if (self.c.cur().type == .identifier or self.c.cur().type == .keyword_yield)
+            self.c.advance().lexeme(self.source)
+        else
+            null;
 
         // Optional generic type parameters `<T extends U>`
         if (self.c.cur().type == .punct_lt) {
@@ -616,18 +635,23 @@ const Stripper = struct {
         return false;
     }
 
-    /// Checks whether `<Type>expr` at cursor is a legacy angle-bracket type assertion.
+    /// Checks whether `<Type>expr` (including chained `<T1><T2>expr`) at cursor is a
+    /// legacy angle-bracket type assertion.
     fn tryStripAngleAssertion(self: *Stripper) bool {
         const saved = self.c.pos;
-        const lt_start = self.c.cur().start;
-        if (!type_skip.skipAngleListStrict(&self.c)) {
-            self.c.pos = saved;
-            return false;
+        const first_lt_start = self.c.cur().start;
+        var count: usize = 0;
+        var last_gt_end: usize = first_lt_start;
+
+        while (self.c.cur().type == .punct_lt) {
+            if (!type_skip.skipAngleListStrict(&self.c)) break;
+            last_gt_end = self.c.prev().end;
+            count += 1;
+            if (self.c.cur().had_lt) break;
         }
-        const lt_end = self.c.prev().end;
-        const after = self.c.cur();
-        if (!after.had_lt and canStartUnaryExpr(after.type)) {
-            self.blank(lt_start, lt_end);
+
+        if (count > 0 and !self.c.cur().had_lt and canStartUnaryExpr(self.c.cur().type)) {
+            self.blank(first_lt_start, last_gt_end);
             return true;
         }
         self.c.pos = saved;
@@ -905,11 +929,11 @@ const Stripper = struct {
                 }
                 if (self.c.cur().type == .punct_lbrace) {
                     if (param_props.items.len > 0) {
-                        const insert_pos = transform.findConstructorInsertPos(self.c.tokens, self.c.pos);
-                        const assign_js = try transform.buildParamPropAssignments(self.allocator, param_props.items);
+                        const ins = transform.findConstructorInsertPos(self.c.tokens, self.c.pos);
+                        const assign_js = try transform.buildParamPropAssignments(self.allocator, param_props.items, ins.needs_semi);
                         try self.patches.append(self.allocator, .{
-                            .start = insert_pos,
-                            .end = insert_pos,
+                            .start = ins.pos,
+                            .end = ins.pos,
                             .text = assign_js,
                         });
                     }
@@ -996,12 +1020,14 @@ const Stripper = struct {
         _ = self.c.advance(); // '{'
         var stmt_start = true;
         while (!self.c.isEof() and self.c.cur().type != .punct_rbrace) {
+            const before = self.c.pos;
             if (self.c.cur().type == .punct_lbrace) {
                 try self.stripBlock();
                 stmt_start = true;
                 continue;
             }
             stmt_start = try self.step(stmt_start);
+            if (self.c.pos == before) _ = self.c.advance();
         }
         if (self.c.cur().type == .punct_rbrace) _ = self.c.advance();
     }
@@ -1082,7 +1108,9 @@ const Stripper = struct {
                 continue;
             }
 
+            const before = self.c.pos;
             _ = try self.step(brace_depth > 0 and (self.c.prev().type == .punct_lbrace or self.c.prev().type == .punct_semi or self.c.prev().type == .punct_rbrace));
+            if (self.c.pos == before) _ = self.c.advance();
         }
     }
 
@@ -1225,10 +1253,11 @@ const Stripper = struct {
         if ((next.isIdent(self.source, "namespace") or next.isIdent(self.source, "module")) and
             self.c.peek(2).type == .identifier and !self.c.peek(2).had_lt)
         {
+            _ = self.c.advance(); // 'export'
+            if (self.tryStripTypeOnlyNamespace(start)) return true;
             if (self.options.erasable_only) {
                 return self.fail(error.UnsupportedSyntax, next, "TypeScript 'namespace' is not erasable syntax");
             }
-            _ = self.c.advance(); // 'export'
             _ = self.c.advance(); // 'namespace' / 'module'
             const nname = self.c.cur().lexeme(self.source);
             const already = self.top_level and self.declared_top_names.contains(nname);
@@ -1411,11 +1440,49 @@ const Stripper = struct {
         return true;
     }
 
+    /// If `namespace/module A[.B] { ... }` at cursor contains ONLY type/ambient
+    /// declarations (interfaces, type aliases, `declare`, `import type`, empty or
+    /// nested type-only namespaces), blanks the entire declaration and returns `true`.
+    fn tryStripTypeOnlyNamespace(self: *Stripper, decl_start: usize) bool {
+        const saved = self.c.pos;
+        _ = self.c.advance(); // 'namespace' / 'module'
+        if (self.c.cur().type != .identifier) {
+            self.c.pos = saved;
+            return false;
+        }
+        _ = self.c.advance();
+        while (self.c.cur().type == .punct_dot) {
+            _ = self.c.advance();
+            if (self.c.cur().type != .identifier) {
+                self.c.pos = saved;
+                return false;
+            }
+            _ = self.c.advance();
+        }
+        if (self.c.cur().type != .punct_lbrace) {
+            self.c.pos = saved;
+            return false;
+        }
+        const lbrace_idx = self.c.pos;
+        if (!type_skip.skipBalanced(&self.c, .punct_lbrace, .punct_rbrace)) {
+            self.c.pos = saved;
+            return false;
+        }
+        const rbrace_idx = self.c.pos - 1;
+        if (!isTypeOnlyNamespaceBody(self.source, self.c.tokens, lbrace_idx + 1, rbrace_idx)) {
+            self.c.pos = saved;
+            return false;
+        }
+        self.skipOptionalSemi();
+        self.blank(decl_start, self.c.prev().end);
+        return true;
+    }
+
     fn tryStripInterface(self: *Stripper, decl_start: usize) bool {
         const saved = self.c.pos;
         _ = self.c.advance(); // 'interface'
 
-        if (self.c.cur().type != .identifier or self.c.cur().had_lt) {
+        if ((self.c.cur().type != .identifier and self.c.cur().type != .keyword_void) or self.c.cur().had_lt) {
             self.c.pos = saved;
             return false;
         }
@@ -1451,7 +1518,7 @@ const Stripper = struct {
         const saved = self.c.pos;
         _ = self.c.advance(); // 'type'
 
-        if (self.c.cur().type != .identifier or self.c.cur().had_lt) {
+        if ((self.c.cur().type != .identifier and self.c.cur().type != .keyword_void) or self.c.cur().had_lt) {
             self.c.pos = saved;
             return false;
         }
@@ -1559,6 +1626,7 @@ const Stripper = struct {
                 } else {
                     break;
                 }
+                if (self.c.cur().type == .punct_bang) _ = self.c.advance();
                 if (self.c.cur().type == .punct_colon) {
                     _ = self.c.advance();
                     _ = type_skip.skipType(&self.c);
@@ -1593,6 +1661,69 @@ const Stripper = struct {
         if (self.c.cur().type == .punct_semi) _ = self.c.advance();
     }
 };
+
+fn isTypeOnlyNamespaceBody(source: []const u8, tokens: []const Tok, start_idx: usize, end_idx: usize) bool {
+    var c: Cursor = .{ .source = source, .tokens = tokens, .pos = start_idx };
+    while (c.pos < end_idx and !c.isEof()) {
+        if (c.cur().type == .punct_semi) {
+            _ = c.advance();
+            continue;
+        }
+        if (c.cur().type == .keyword_export) {
+            _ = c.advance();
+            if (c.pos >= end_idx) return false;
+        }
+        if (c.isIdent("interface")) {
+            _ = c.advance();
+            while (c.pos < end_idx and c.cur().type != .punct_lbrace) _ = c.advance();
+            if (c.pos >= end_idx or !type_skip.skipBalanced(&c, .punct_lbrace, .punct_rbrace)) return false;
+            continue;
+        }
+        if (c.isIdent("type") and c.peek(1).type == .identifier) {
+            _ = c.advance(); // 'type'
+            _ = c.advance(); // name
+            if (c.cur().type == .punct_lt) _ = type_skip.skipAngleList(&c);
+            if (c.cur().type != .punct_assign) return false;
+            _ = c.advance(); // '='
+            _ = type_skip.skipType(&c);
+            if (c.cur().type == .punct_semi) _ = c.advance();
+            continue;
+        }
+        if (c.isIdent("declare")) {
+            _ = c.advance();
+            // Skip ambient declaration inside namespace (`declare module/namespace/class/function/const/var/let/interface/type/enum`)
+            var saw_brace = false;
+            while (c.pos < end_idx and c.cur().type != .punct_semi) {
+                if (c.cur().type == .punct_lbrace) {
+                    if (!type_skip.skipBalanced(&c, .punct_lbrace, .punct_rbrace)) return false;
+                    saw_brace = true;
+                    break;
+                }
+                if (c.cur().had_lt and c.pos > start_idx + 1) break;
+                _ = c.advance();
+            }
+            if (!saw_brace and c.cur().type == .punct_semi) _ = c.advance();
+            continue;
+        }
+        if (c.cur().type == .keyword_import and c.peek(1).isIdent(source, "type")) {
+            _ = c.advance();
+            while (c.pos < end_idx and c.cur().type != .punct_semi and !c.cur().had_lt) _ = c.advance();
+            if (c.cur().type == .punct_semi) _ = c.advance();
+            continue;
+        }
+        if ((c.isIdent("namespace") or c.isIdent("module")) and c.peek(1).type == .identifier) {
+            _ = c.advance();
+            while (c.pos < end_idx and c.cur().type != .punct_lbrace) _ = c.advance();
+            if (c.pos >= end_idx) return false;
+            const sub_l = c.pos;
+            if (!type_skip.skipBalanced(&c, .punct_lbrace, .punct_rbrace)) return false;
+            if (!isTypeOnlyNamespaceBody(source, tokens, sub_l + 1, c.pos - 1)) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
 
 fn isTsMemberModifier(tok: Tok, source: []const u8) bool {
     return tok.isIdent(source, "public") or
@@ -1713,6 +1844,8 @@ fn canPrecedeAngleAssertion(prev: TokenType) bool {
         .keyword_typeof,
         .keyword_void,
         .keyword_default,
+        .template_head,
+        .template_middle,
         => true,
         else => false,
     };

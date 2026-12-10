@@ -45,6 +45,11 @@ pub fn tokenizeWithDiag(allocator: Allocator, source: []const u8, diag: ?*zts.Di
     var paren_stack: std.ArrayList(ParenKind) = .empty;
     defer paren_stack.deinit(allocator);
 
+    // Tracks whether each `{` opened an object literal expression (true -> div_allowed after `}`)
+    // or a statement/function/class block (false -> regex_allowed after `}`).
+    var brace_expr_stack: std.ArrayList(bool) = .empty;
+    defer brace_expr_stack.deinit(allocator);
+
     // Each entry tracks nested `{` depth inside an active `${ ... }` substitution.
     var tmpl_braces: std.ArrayList(u32) = .empty;
     defer tmpl_braces.deinit(allocator);
@@ -102,7 +107,7 @@ pub fn tokenizeWithDiag(allocator: Allocator, source: []const u8, diag: ?*zts.Di
 
         if (t.type == .eof) break;
 
-        // Track paren kind for regex-after-rparen disambiguation.
+        // Track paren and brace kinds for regex-vs-division disambiguation after `)` / `}`.
         if (t.type == .punct_lparen) {
             const pk: ParenKind = switch (prev_type) {
                 .keyword_if, .keyword_while, .keyword_for, .keyword_with => .control_cond,
@@ -112,6 +117,37 @@ pub fn tokenizeWithDiag(allocator: Allocator, source: []const u8, diag: ?*zts.Di
         } else if (t.type == .punct_rparen) {
             const closed = paren_stack.pop() orelse .normal;
             ctx = if (closed == .control_cond) .regex_allowed else .div_allowed;
+            prev_type = t.type;
+            continue;
+        } else if (t.type == .punct_lbrace) {
+            const is_expr_brace = switch (prev_type) {
+                .punct_assign,
+                .punct_plus_assign,
+                .punct_minus_assign,
+                .punct_lparen,
+                .punct_lbracket,
+                .punct_comma,
+                .punct_question,
+                .punct_ampamp,
+                .punct_pipepipe,
+                .punct_question_question,
+                .punct_plus,
+                .punct_minus,
+                .punct_star,
+                .punct_slash,
+                .punct_percent,
+                .punct_bang,
+                .punct_tilde,
+                .keyword_return,
+                .keyword_throw,
+                .keyword_yield,
+                => true,
+                else => false,
+            };
+            try brace_expr_stack.append(allocator, is_expr_brace);
+        } else if (t.type == .punct_rbrace) {
+            const was_expr = brace_expr_stack.pop() orelse false;
+            ctx = if (was_expr) .div_allowed else .regex_allowed;
             prev_type = t.type;
             continue;
         }

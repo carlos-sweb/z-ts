@@ -14,6 +14,19 @@ pub fn build(b: *std.Build) void {
     });
     zts_module.addImport("zlexer", zlexer_module);
 
+    const cli_exe = b.addExecutable(.{
+        .name = "zts-cli",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    cli_exe.root_module.addImport("zts", zts_module);
+    const install_cli = b.addInstallArtifact(cli_exe, .{});
+    const cli_step = b.step("cli", "Build the zts-cli conformance helper");
+    cli_step.dependOn(&install_cli.step);
+
     const docs_library = b.addLibrary(.{
         .name = "zts",
         .root_module = zts_module,

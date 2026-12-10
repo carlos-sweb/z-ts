@@ -27,6 +27,19 @@ Designed for [`z-run`](https://github.com/carlos-sweb/z-run): blanks erasable Ty
 zig build test
 ```
 
+## Official TypeScript conformance
+
+`z-ts` includes a conformance runner ([tools/conformance.mjs](tools/conformance.mjs) + `zig build cli`) verified against `microsoft/TypeScript`'s official `tests/cases/conformance/` suite (5,701 `.ts` files):
+
+- **`--strip-only` (Node parity):** `2,831 / 2,844` (**99.54%**, `0` `z-ts` errors; remaining 13 are `esDecorators` / negative error-recovery tests).
+- **`transform` (default in `z-run`):** `3,331 / 3,371` (**98.81%**, including `enum`, constructor parameter properties, and `namespace`).
+
+```bash
+zig build cli -Doptimize=ReleaseFast
+node --experimental-vm-modules tools/conformance.mjs --strip-only
+node --experimental-vm-modules tools/conformance.mjs
+```
+
 ## API
 
 ```zig

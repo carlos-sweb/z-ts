@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const zlexer = @import("zlexer");
 const stripper = @import("stripper.zig");
 
-pub const version = "0.4.2";
+pub const version = "0.5.0";
 
 pub const StripError = error{
     OutOfMemory,

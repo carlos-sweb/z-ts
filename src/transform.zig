@@ -345,6 +345,9 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
+    var declared_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer declared_names.deinit(allocator);
+
     var c: Cursor = .{ .source = raw_body, .tokens = toks, .pos = 0 };
     var seg_start: usize = 0;
     var brace_depth: usize = 0;
@@ -383,7 +386,10 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
             if (c.isIdent("enum") or (c.cur().type == .keyword_const and c.peek(1).isIdent(raw_body, "enum"))) {
                 if (c.cur().type == .keyword_const) _ = c.advance();
                 _ = c.advance(); // 'enum'
-                const enum_js = try emitEnum(allocator, &c, true, ns_name, false);
+                const ename = if (c.cur().type == .identifier) c.cur().lexeme(raw_body) else "";
+                const already = ename.len > 0 and declared_names.contains(ename);
+                if (ename.len > 0) try declared_names.put(allocator, ename, {});
+                const enum_js = try emitEnum(allocator, &c, true, ns_name, already);
                 defer allocator.free(enum_js);
                 try out.appendSlice(allocator, enum_js);
                 seg_start = if (c.pos > 0) c.prev().end else raw_body.len;
@@ -393,7 +399,10 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
             // `export namespace Sub { ... }`
             if (c.isIdent("namespace") or c.isIdent("module")) {
                 _ = c.advance();
-                const ns_js = try emitNamespace(allocator, &c, true, ns_name, false);
+                const sname = if (c.cur().type == .identifier) c.cur().lexeme(raw_body) else "";
+                const already = sname.len > 0 and declared_names.contains(sname);
+                if (sname.len > 0) try declared_names.put(allocator, sname, {});
+                const ns_js = try emitNamespace(allocator, &c, true, ns_name, already);
                 defer allocator.free(ns_js);
                 try out.appendSlice(allocator, ns_js);
                 seg_start = if (c.pos > 0) c.prev().end else raw_body.len;
@@ -420,6 +429,7 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
                     defer allocator.free(stripped_decl);
                     try out.appendSlice(allocator, stripped_decl);
                     if (fn_name.len > 0) {
+                        try declared_names.put(allocator, fn_name, {});
                         try out.appendSlice(allocator, " ");
                         try out.appendSlice(allocator, ns_name);
                         try out.appendSlice(allocator, ".");
@@ -452,6 +462,7 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
                 defer allocator.free(stripped_decl);
                 try out.appendSlice(allocator, stripped_decl);
                 if (cls_name.len > 0) {
+                    try declared_names.put(allocator, cls_name, {});
                     try out.appendSlice(allocator, " ");
                     try out.appendSlice(allocator, ns_name);
                     try out.appendSlice(allocator, ".");
@@ -517,9 +528,10 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
 }
 
 /// Builds the `this.x = x; this.y = y;` assignment snippet for constructor parameter properties.
-pub fn buildParamPropAssignments(allocator: Allocator, prop_names: []const []const u8) Allocator.Error![]u8 {
+pub fn buildParamPropAssignments(allocator: Allocator, prop_names: []const []const u8, needs_semi: bool) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
+    if (needs_semi) try buf.append(allocator, ';');
     for (prop_names) |name| {
         try buf.appendSlice(allocator, " this.");
         try buf.appendSlice(allocator, name);
@@ -530,10 +542,15 @@ pub fn buildParamPropAssignments(allocator: Allocator, prop_names: []const []con
     return buf.toOwnedSlice(allocator);
 }
 
+pub const InsertPos = struct {
+    pos: usize,
+    needs_semi: bool = false,
+};
+
 /// Finds the byte offset inside a constructor body `{ ... }` where parameter-property
 /// assignments should be inserted: immediately after `super(...);` if present at top
 /// level of the constructor body, otherwise immediately after `{`.
-pub fn findConstructorInsertPos(tokens: []const Tok, body_lbrace_idx: usize) usize {
+pub fn findConstructorInsertPos(tokens: []const Tok, body_lbrace_idx: usize) InsertPos {
     const lbrace_end = tokens[body_lbrace_idx].end;
     var i = body_lbrace_idx + 1;
     var brace_depth: usize = 0;
@@ -560,16 +577,16 @@ pub fn findConstructorInsertPos(tokens: []const Tok, body_lbrace_idx: usize) usi
                     pdepth -= 1;
                     if (pdepth == 0) {
                         if (j + 1 < tokens.len and tokens[j + 1].type == .punct_semi) {
-                            return tokens[j + 1].end;
+                            return .{ .pos = tokens[j + 1].end, .needs_semi = false };
                         }
-                        return tokens[j].end;
+                        return .{ .pos = tokens[j].end, .needs_semi = true };
                     }
                 }
             }
         }
     }
 
-    return lbrace_end;
+    return .{ .pos = lbrace_end, .needs_semi = false };
 }
 
 fn appendMemberProp(allocator: Allocator, out: *std.ArrayList(u8), enum_name: []const u8, raw_key: []const u8, is_string_key: bool) Allocator.Error!void {

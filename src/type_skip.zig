@@ -491,6 +491,7 @@ fn skipPrimaryType(c: *Cursor) bool {
         .keyword_null,
         .keyword_void,
         .keyword_this,
+        .keyword_yield,
         => {
             _ = c.advance();
             return true;

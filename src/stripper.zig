@@ -130,7 +130,7 @@ const Stripper = struct {
         if (tok.type == .keyword_catch and self.c.peek(1).type == .punct_lparen) {
             _ = self.c.advance(); // 'catch'
             _ = self.c.advance(); // '('
-            self.stripBindingPatternAndType(false);
+            try self.stripBindingPatternAndType(false);
             if (self.c.cur().type == .punct_rparen) _ = self.c.advance();
             return false;
         }
@@ -315,7 +315,7 @@ const Stripper = struct {
         _ = self.c.advance(); // 'const' / 'let' / 'var'
 
         while (!self.c.isEof()) {
-            self.stripBindingPatternAndType(true);
+            try self.stripBindingPatternAndType(true);
 
             // Optional initializer `= expr`
             if (self.c.cur().type == .punct_assign) {
@@ -334,16 +334,11 @@ const Stripper = struct {
         }
     }
 
-    /// Consumes a binding pattern (`ident`, `{ ... }`, `[ ... ]`) and blanks any
-    /// trailing `!: Type` (when `allow_definite_bang`) or `: Type` (or `?: Type`
-    /// handled by `stripParamList`).
-    fn stripBindingPatternAndType(self: *Stripper, allow_definite_bang: bool) void {
-        switch (self.c.cur().type) {
-            .identifier => _ = self.c.advance(),
-            .punct_lbrace => _ = type_skip.skipBalanced(&self.c, .punct_lbrace, .punct_rbrace),
-            .punct_lbracket => _ = type_skip.skipBalanced(&self.c, .punct_lbracket, .punct_rbracket),
-            else => return,
-        }
+    /// Consumes a binding pattern (`ident`, `{ ... }`, `[ ... ]`), recursively
+    /// stripping any types inside default-value expressions (`= expr`), and blanks
+    /// any trailing `!: Type` (when `allow_definite_bang`) or `: Type`.
+    fn stripBindingPatternAndType(self: *Stripper, allow_definite_bang: bool) zts.StripError!void {
+        try self.stripBindingPattern();
 
         // Definite assignment assertion `let x!: number;`
         if (allow_definite_bang and self.c.cur().type == .punct_bang and self.c.peek(1).type == .punct_colon) {
@@ -358,6 +353,69 @@ const Stripper = struct {
             const colon_start = self.c.advance().start; // ':'
             _ = type_skip.skipTypeAnnotation(&self.c);
             self.blank(colon_start, self.c.prev().end);
+        }
+    }
+
+    /// Recursively walks a binding pattern (`ident`, `{ ... }`, `[ ... ]`),
+    /// stripping TypeScript syntax inside default-value initializers (`= expr`)
+    /// and computed property keys (`[expr]`).
+    fn stripBindingPattern(self: *Stripper) zts.StripError!void {
+        switch (self.c.cur().type) {
+            .identifier => _ = self.c.advance(),
+            .punct_lbrace => {
+                _ = self.c.advance(); // '{'
+                while (!self.c.isEof() and self.c.cur().type != .punct_rbrace) {
+                    if (self.c.cur().type == .punct_comma) {
+                        _ = self.c.advance();
+                        continue;
+                    }
+                    if (self.c.cur().type == .punct_ellipsis) {
+                        _ = self.c.advance();
+                        try self.stripBindingPattern();
+                        continue;
+                    }
+                    // Property key (`ident`, `str`, `num`, `[computed]`, or keyword)
+                    if (self.c.cur().type == .punct_lbracket) {
+                        _ = self.c.advance();
+                        try self.stripExprUntil(&.{.punct_rbracket});
+                        if (self.c.cur().type == .punct_rbracket) _ = self.c.advance();
+                    } else {
+                        _ = self.c.advance();
+                    }
+                    // Renamed or nested binding: `key: subPattern`
+                    if (self.c.cur().type == .punct_colon) {
+                        _ = self.c.advance();
+                        try self.stripBindingPattern();
+                    }
+                    // Default value: `= expr` (e.g. `coercer = (v: unknown) => v`)
+                    if (self.c.cur().type == .punct_assign) {
+                        _ = self.c.advance();
+                        try self.stripExprUntil(&.{ .punct_comma, .punct_rbrace });
+                    }
+                }
+                if (self.c.cur().type == .punct_rbrace) _ = self.c.advance();
+            },
+            .punct_lbracket => {
+                _ = self.c.advance(); // '['
+                while (!self.c.isEof() and self.c.cur().type != .punct_rbracket) {
+                    if (self.c.cur().type == .punct_comma) {
+                        _ = self.c.advance();
+                        continue;
+                    }
+                    if (self.c.cur().type == .punct_ellipsis) {
+                        _ = self.c.advance();
+                        try self.stripBindingPattern();
+                        continue;
+                    }
+                    try self.stripBindingPattern();
+                    if (self.c.cur().type == .punct_assign) {
+                        _ = self.c.advance();
+                        try self.stripExprUntil(&.{ .punct_comma, .punct_rbracket });
+                    }
+                }
+                if (self.c.cur().type == .punct_rbracket) _ = self.c.advance();
+            },
+            else => return,
         }
     }
 
@@ -430,9 +488,7 @@ const Stripper = struct {
 
             // Binding pattern (`ident`, `{ ... }`, `[ ... ]`)
             switch (self.c.cur().type) {
-                .identifier => _ = self.c.advance(),
-                .punct_lbrace => _ = type_skip.skipBalanced(&self.c, .punct_lbrace, .punct_rbrace),
-                .punct_lbracket => _ = type_skip.skipBalanced(&self.c, .punct_lbracket, .punct_rbracket),
+                .identifier, .punct_lbrace, .punct_lbracket => try self.stripBindingPattern(),
                 else => {
                     _ = self.c.advance();
                     param_index += 1;

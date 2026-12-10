@@ -400,33 +400,40 @@ fn transformNamespaceBody(allocator: Allocator, raw_body: []const u8, ns_name: [
                 continue;
             }
 
-            // `export [async] function name(...) { ... }`
+            // `export [async] function name(...) { ... }` (and overload signatures without `{`)
             if (c.cur().type == .keyword_function or (c.isIdent("async") and c.peek(1).type == .keyword_function)) {
                 const decl_start = c.cur().start;
                 if (c.isIdent("async")) _ = c.advance();
                 _ = c.advance(); // 'function'
                 if (c.cur().type == .punct_star) _ = c.advance();
                 const fn_name = if (c.cur().type == .identifier) c.advance().lexeme(raw_body) else "";
-                while (!c.isEof() and c.cur().type != .punct_lbrace and c.cur().type != .punct_semi) _ = c.advance();
+                if (c.cur().type == .punct_lt) _ = type_skip.skipAngleList(&c);
+                if (c.cur().type == .punct_lparen) _ = type_skip.skipBalanced(&c, .punct_lparen, .punct_rparen);
+                if (c.cur().type == .punct_colon) {
+                    _ = c.advance();
+                    _ = type_skip.skipType(&c);
+                }
                 if (c.cur().type == .punct_lbrace) {
                     _ = type_skip.skipBalanced(&c, .punct_lbrace, .punct_rbrace);
-                } else if (c.cur().type == .punct_semi) {
-                    _ = c.advance();
+                    const decl_end = c.prev().end;
+                    const stripped_decl = try zts.stripTypesWithOptions(allocator, raw_body[decl_start..decl_end], .{ .erasable_only = false });
+                    defer allocator.free(stripped_decl);
+                    try out.appendSlice(allocator, stripped_decl);
+                    if (fn_name.len > 0) {
+                        try out.appendSlice(allocator, " ");
+                        try out.appendSlice(allocator, ns_name);
+                        try out.appendSlice(allocator, ".");
+                        try out.appendSlice(allocator, fn_name);
+                        try out.appendSlice(allocator, " = ");
+                        try out.appendSlice(allocator, fn_name);
+                        try out.appendSlice(allocator, ";");
+                    }
+                    seg_start = decl_end;
+                } else {
+                    // Overload signature (with or without `;`): drop completely.
+                    if (c.cur().type == .punct_semi) _ = c.advance();
+                    seg_start = c.prev().end;
                 }
-                const decl_end = c.prev().end;
-                const stripped_decl = try zts.stripTypesWithOptions(allocator, raw_body[decl_start..decl_end], .{ .erasable_only = false });
-                defer allocator.free(stripped_decl);
-                try out.appendSlice(allocator, stripped_decl);
-                if (fn_name.len > 0) {
-                    try out.appendSlice(allocator, " ");
-                    try out.appendSlice(allocator, ns_name);
-                    try out.appendSlice(allocator, ".");
-                    try out.appendSlice(allocator, fn_name);
-                    try out.appendSlice(allocator, " = ");
-                    try out.appendSlice(allocator, fn_name);
-                    try out.appendSlice(allocator, ";");
-                }
-                seg_start = decl_end;
                 continue;
             }
 

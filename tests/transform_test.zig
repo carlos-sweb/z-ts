@@ -186,3 +186,25 @@ test "Elision: imports referenced inside transformed enum/namespace are preserve
     try testing.expect(std.mem.indexOf(u8, out, "Helper") != null);
     try testing.expect(std.mem.indexOf(u8, out, "OnlyType") == null);
 }
+
+test "Transform: ASI function overloads inside namespace and typed defaults inside destructuring" {
+    const src =
+        \\export namespace Result {
+        \\  export function combine<T>(list: T[]): T
+        \\  export function combine<T>(list: readonly T[]): T
+        \\  export function combine<T>(list: readonly T[]): T {
+        \\    const { fn = (v: unknown) => v, arr: [first = (x: number): number => x] = [] } = cfg;
+        \\    return fn(first(list[0])) as T;
+        \\  }
+        \\}
+    ;
+    const out = try transformTs(src);
+    defer testing.allocator.free(out);
+    // No stray `export function` inside the namespace IIFE.
+    try testing.expect(std.mem.indexOf(u8, out, "export function") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "Result.combine = combine;") != null);
+    // Typed arrow defaults inside destructuring were stripped cleanly.
+    try testing.expect(std.mem.indexOf(u8, out, ": unknown") == null);
+    try testing.expect(std.mem.indexOf(u8, out, ": number") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "as T") == null);
+}

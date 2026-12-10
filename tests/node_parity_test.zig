@@ -187,3 +187,32 @@ test "Node parity: non-erasable constructs rejected with accurate line numbers" 
         try testing.expectEqual(c.line, diag.line);
     }
 }
+
+test "Zod v4 real-world cases: export class + interface, switch blocks, keyword prop + as, infer extends in template type" {
+    const src =
+        \\export class Foo { constructor() {} }
+        \\interface AfterClass { x: number }
+        \\export type AliasAfterClass<T> = T extends `${infer U extends string}` ? U : never;
+        \\function sw(kind: string) {
+        \\  switch (kind) {
+        \\    case "a": {
+        \\      let s: string = "ok";
+        \\      return { out: def.in as any, s };
+        \\    }
+        \\    default: {
+        \\      kind satisfies never;
+        \\      return null;
+        \\    }
+        \\  }
+        \\}
+    ;
+    const out = try zts.stripTypes(testing.allocator, src);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(countLines(src), countLines(out));
+    try testing.expect(std.mem.indexOf(u8, out, "AfterClass") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "infer") == null);
+    try testing.expect(std.mem.indexOf(u8, out, ": string") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "as any") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "satisfies") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "return { out: def.in       , s };") != null);
+}

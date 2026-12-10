@@ -15,7 +15,7 @@ const TokenType = tokens_mod.TokenType;
 const Cursor = type_skip.Cursor;
 
 pub fn strip(allocator: Allocator, source: []const u8, options: zts.Options) zts.StripError![]u8 {
-    const toks = try tokens_mod.tokenize(allocator, source);
+    const toks = try tokens_mod.tokenizeWithDiag(allocator, source, options.diagnostic);
     defer allocator.free(toks);
 
     const out = try allocator.dupe(u8, source);
@@ -38,7 +38,7 @@ pub fn strip(allocator: Allocator, source: []const u8, options: zts.Options) zts
 
     const should_elide = options.elide_unused_imports orelse !options.erasable_only;
     if (should_elide and s.has_value_imports) {
-        try elideUnusedImports(allocator, out, s.patches.items);
+        try elideUnusedImports(allocator, out, s.patches.items, options.diagnostic);
     }
 
     if (s.patches.items.len == 0) return out;
@@ -156,7 +156,7 @@ const Stripper = struct {
 
         // `as Type` / `as const` / `satisfies Type`
         if ((tok.isIdent(self.source, "as") or tok.isIdent(self.source, "satisfies")) and
-            !tok.had_lt and self.c.pos > 0 and canEndExpr(self.c.prev().type))
+            !tok.had_lt and self.c.pos > 0 and canEndExprAt(self.c.tokens, self.c.pos - 1))
         {
             const op_start = self.c.advance().start;
             if (tok.isIdent(self.source, "as") and self.c.cur().type == .keyword_const) {
@@ -170,14 +170,16 @@ const Stripper = struct {
         }
 
         // Postfix non-null assertion `expr!` (not prefix `!expr`, not `!=`/`!==`)
-        if (tok.type == .punct_bang and !tok.had_lt and self.c.pos > 0 and canEndExpr(self.c.prev().type)) {
+        if (tok.type == .punct_bang and !tok.had_lt and self.c.pos > 0 and canEndExprAt(self.c.tokens, self.c.pos - 1)) {
             _ = self.c.advance();
             self.blank(tok.start, tok.end);
             return false;
         }
 
-        // Object literal `{ ... }` in expression position (for typed methods/getters/setters)
-        if (tok.type == .punct_lbrace and !stmt_start and self.c.pos > 0 and isObjectLiteralContext(self.c.prev().type)) {
+        // Object literal `{ ... }` in expression position (for typed methods/getters/setters).
+        // Note: at statement level, `{` after `:` is a block (`case x: {`, `default: {`, `lbl: {`),
+        // not an object literal; object literals after `:` inside expressions are handled in `stripExprUntil`.
+        if (tok.type == .punct_lbrace and !stmt_start and self.c.pos > 0 and isObjectLiteralContextStmt(self.c.prev().type)) {
             try self.stripObjectLiteral();
             return false;
         }
@@ -189,7 +191,7 @@ const Stripper = struct {
             if (try self.tryStripGenericArrowFunction()) {
                 return false;
             }
-            if (!tok.had_lt and self.c.pos > 0 and canPrecedeTypeArgs(self.c.prev().type)) {
+            if (!tok.had_lt and self.c.pos > 0 and canPrecedeTypeArgsAt(self.c.tokens, self.c.pos - 1)) {
                 if (self.tryStripCallTypeArgs()) {
                     return false;
                 }
@@ -971,7 +973,12 @@ const Stripper = struct {
                 for (stops) |s| {
                     if (tt == s) return;
                 }
-                if (tt == .keyword_in or self.c.isIdent("of")) return;
+                if ((tt == .keyword_in or self.c.isIdent("of")) and
+                    (self.c.pos == 0 or self.c.prev().type != .punct_dot) and
+                    std.mem.indexOfScalar(TokenType, stops, .punct_semi) != null)
+                {
+                    return;
+                }
                 if (allow_asi and self.c.cur().had_lt and self.c.pos > 0 and
                     canEndStmtBeforeNewline(self.c.prev().type) and
                     !continuesExprAfterNewline(tt))
@@ -1056,6 +1063,17 @@ const Stripper = struct {
         }
 
         // `export [default] [abstract] class ...`
+        if (next.type == .keyword_class and !next.had_lt) {
+            _ = self.c.advance(); // 'export'
+            try self.stripClass(start);
+            return true;
+        }
+        if (next.type == .keyword_default and self.c.peek(2).type == .keyword_class and !self.c.peek(2).had_lt) {
+            _ = self.c.advance(); // 'export'
+            _ = self.c.advance(); // 'default'
+            try self.stripClass(start);
+            return true;
+        }
         if (next.isIdent(self.source, "abstract") and self.c.peek(2).type == .keyword_class and !self.c.peek(2).had_lt) {
             _ = self.c.advance(); // 'export'
             const abs_tok = self.c.advance(); // 'abstract'
@@ -1562,6 +1580,38 @@ fn canEndExpr(tt: TokenType) bool {
     };
 }
 
+fn canEndExprAt(tokens: []const Tok, idx: usize) bool {
+    if (canEndExpr(tokens[idx].type)) return true;
+    // After `.`, any reserved keyword (e.g. `def.in`, `obj.default`, `obj.delete`) is a property name.
+    if (idx > 0 and tokens[idx - 1].type == .punct_dot) return true;
+    return false;
+}
+
+fn canPrecedeTypeArgsAt(tokens: []const Tok, idx: usize) bool {
+    if (canPrecedeTypeArgs(tokens[idx].type)) return true;
+    if (idx > 0 and tokens[idx - 1].type == .punct_dot) return true;
+    return false;
+}
+
+fn isObjectLiteralContextStmt(prev: TokenType) bool {
+    return switch (prev) {
+        .punct_assign,
+        .punct_lparen,
+        .punct_lbracket,
+        .punct_comma,
+        .punct_question,
+        .punct_ampamp,
+        .punct_pipepipe,
+        .punct_question_question,
+        .keyword_return,
+        .keyword_throw,
+        .keyword_yield,
+        .keyword_default,
+        => true,
+        else => false,
+    };
+}
+
 fn isObjectLiteralContext(prev: TokenType) bool {
     return switch (prev) {
         .punct_assign,
@@ -1722,8 +1772,8 @@ fn continuesExprAfterNewline(tt: TokenType) bool {
 /// (e.g. `import { MyInterface, myFn } from './mod'` without the `type` keyword).
 /// Side-effect imports (`import './a'`) and empty imports (`import {} from './a'`)
 /// are never elided.
-fn elideUnusedImports(allocator: Allocator, out: []u8, patches: []const transform.Patch) zts.StripError!void {
-    const toks = try tokens_mod.tokenize(allocator, out);
+fn elideUnusedImports(allocator: Allocator, out: []u8, patches: []const transform.Patch, diag: ?*zts.Diagnostic) zts.StripError!void {
+    const toks = try tokens_mod.tokenizeWithDiag(allocator, out, diag);
     defer allocator.free(toks);
 
     const ImportSpan = struct { start_idx: usize, end_idx: usize };

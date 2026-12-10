@@ -32,7 +32,13 @@ const ParenKind = enum {
     control_cond, // if / while / for / with (...) -> regex allowed after ')'
 };
 
+const zts = @import("zts.zig");
+
 pub fn tokenize(allocator: Allocator, source: []const u8) error{ OutOfMemory, LexError }![]Tok {
+    return tokenizeWithDiag(allocator, source, null);
+}
+
+pub fn tokenizeWithDiag(allocator: Allocator, source: []const u8, diag: ?*zts.Diagnostic) error{ OutOfMemory, LexError }![]Tok {
     var list: std.ArrayList(Tok) = .empty;
     errdefer list.deinit(allocator);
 
@@ -48,7 +54,12 @@ pub fn tokenize(allocator: Allocator, source: []const u8) error{ OutOfMemory, Le
     var prev_type: TokenType = .eof;
 
     while (true) {
-        var tok = lexer.nextToken(ctx) catch return error.LexError;
+        var tok = lexer.nextToken(ctx) catch |err| {
+            if (diag) |d| {
+                d.* = .{ .line = lexer.line, .column = lexer.column, .message = @errorName(err) };
+            }
+            return error.LexError;
+        };
 
         // If `}` closes an active template substitution, re-lex from `}` via continueTemplate.
         if (tok.type == .punct_rbrace and tmpl_braces.items.len > 0 and tmpl_braces.items[tmpl_braces.items.len - 1] == 0) {
@@ -60,7 +71,12 @@ pub fn tokenize(allocator: Allocator, source: []const u8) error{ OutOfMemory, Le
             lexer.pos = rbrace_start;
             lexer.line = rbrace_line;
             lexer.column = rbrace_col;
-            tok = lexer.continueTemplate() catch return error.LexError;
+            tok = lexer.continueTemplate() catch |err| {
+                if (diag) |d| {
+                    d.* = .{ .line = lexer.line, .column = lexer.column, .message = @errorName(err) };
+                }
+                return error.LexError;
+            };
 
             if (tok.type == .template_tail) {
                 _ = tmpl_braces.pop();

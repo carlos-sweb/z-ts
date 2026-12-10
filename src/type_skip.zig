@@ -391,7 +391,21 @@ fn skipUnaryOrFunctionType(c: *Cursor) bool {
             }
             continue;
         }
-        if (c.isIdent("readonly") or c.isIdent("keyof") or c.isIdent("unique") or c.isIdent("infer")) {
+        if (c.isIdent("infer") and c.peek(1).type == .identifier and !c.peek(1).had_lt) {
+            _ = c.advance(); // 'infer'
+            _ = c.advance(); // type parameter name
+            // TS 4.7+: `infer T extends Constraint` (only consume `extends` if NOT followed by `?` conditional on outer level,
+            // wait: `T extends U ? X : Y` vs `infer T extends Constraint ? X : Y` — parse constraint up to `?` or delimiter)
+            if (c.cur().type == .keyword_extends and !c.cur().had_lt) {
+                const saved = c.pos;
+                _ = c.advance(); // 'extends'
+                if (!skipUnionOrIntersection(c)) {
+                    c.pos = saved;
+                }
+            }
+            return true;
+        }
+        if (c.isIdent("readonly") or c.isIdent("keyof") or c.isIdent("unique")) {
             // Only treat as prefix operator if not followed by a delimiter that means it's a type name itself.
             const next_t = c.peek(1).type;
             if (next_t != .punct_comma and next_t != .punct_rparen and next_t != .punct_rbracket and
@@ -493,17 +507,23 @@ fn skipPrimaryType(c: *Cursor) bool {
         // Template literal type: `` `foo_${T}_bar` ``
         .template_head => {
             _ = c.advance();
-            while (!c.isEof()) {
-                _ = skipType(c);
+            var tmpl_depth: usize = 1;
+            while (!c.isEof() and tmpl_depth > 0) {
+                if (c.cur().type == .template_head) {
+                    tmpl_depth += 1;
+                    _ = c.advance();
+                    continue;
+                }
                 if (c.cur().type == .template_middle) {
                     _ = c.advance();
                     continue;
                 }
                 if (c.cur().type == .template_tail) {
+                    tmpl_depth -= 1;
                     _ = c.advance();
-                    return true;
+                    continue;
                 }
-                break;
+                _ = c.advance();
             }
             return true;
         },
